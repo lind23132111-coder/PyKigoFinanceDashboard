@@ -20,7 +20,7 @@ To protect your family's real financial privacy, the production environment incl
 
 The main dashboard delivers a 360-degree interactive overview of your net worth and asset breakdown.
 
-![Dashboard](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/dashboard_ultra_en.png)
+![Dashboard](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/dashboard_ultra.png)
 
 - **AI Financial Insights (AI Insight)**:
   - Generates real-time advisory summaries based on your latest portfolio breakdown.
@@ -36,7 +36,7 @@ The main dashboard delivers a 360-degree interactive overview of your net worth 
 
 Give your savings and investments clear purpose and direction.
 
-![Goals](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/goal_ultra_en.png)
+![Goals](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/goal_ultra.png)
 
 ![Goals Input Detail](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/goal_detailed_ultra.png)
 
@@ -53,7 +53,7 @@ Give your savings and investments clear purpose and direction.
 
 Perform deep portfolio analysis, monitor allocation drift, and maintain investment discipline.
 
-![Strategy Desktop](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/strategy_ultra_en.png)
+![Strategy Desktop](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/strategy_ultra.png)
 *Desktop view: Professional 3-column layout displaying holdings list, TradingView charts, and tactical notes.*
 
 - **Portfolio Rebalancing Matrix**:
@@ -72,7 +72,7 @@ Perform deep portfolio analysis, monitor allocation drift, and maintain investme
 
 Simplify daily bookkeeping and household expense splitting.
 
-![Expenses Desktop](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/expenses_ultra_en.png)
+![Expenses Desktop](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/expenses_ultra.png)
 *V2.2 Configuration: Flexible time filtering & mobile optimization.*
 
 - **Flexible Time Period Filters**:
@@ -97,7 +97,7 @@ Simplify daily bookkeeping and household expense splitting.
 
 Use the wizard for quarterly or monthly net worth updates.
 
-![Wizard](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/wizard_ultra_en.png)
+![Wizard](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/wizard_ultra.png)
 
 ![Wizard input detailed](https://raw.githubusercontent.com/wiki/lind23132111-coder/PyKigoFinanceDashboard/images/wizard_detailed_ultra.png)
 
