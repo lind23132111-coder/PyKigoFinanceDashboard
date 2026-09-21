@@ -14,7 +14,7 @@ const DEMO_GOALS = [
     },
     {
         id: "demo-goal-2", name: "日本滑雪之旅", target_amount: 200000,
-        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2026-02-28",
+        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2027-02-28",
         meta: { spent_balance: 0 }
     }
 ];
@@ -27,7 +27,7 @@ const DEMO_GOALS_EN = [
     },
     {
         id: "demo-goal-2", name: "Japan Ski Trip", target_amount: 200000,
-        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2026-02-28",
+        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2027-02-28",
         meta: { spent_balance: 0 }
     }
 ];
