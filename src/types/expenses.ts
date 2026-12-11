@@ -1,19 +1,61 @@
+export type ReconciliationStatus =
+    | 'none'
+    | 'provisional'
+    | 'reconciled'
+    | 'statement_only'
+    | 'invoice_only';
+
+export interface ExpenseLineItem {
+    name: string;
+    subtotal: number;
+}
+
+export interface ExpenseMetadata {
+    schema_version?: number;
+    source_type?: string;
+    parser_id?: string;
+    bank?: string;
+    account_or_card_last4?: string;
+    statement_period?: string;
+    posting_date?: string;
+    gmail_message_id?: string;
+    is_refund_or_credit?: boolean;
+    invoice_voided?: boolean;
+    installment?: string;
+    fx_original?: {
+        currency: string;
+        amount: number;
+        fee_twd?: number;
+    };
+    items?: ExpenseLineItem[];
+    reconciled_sources?: Array<Record<string, unknown>>;
+    classification?: {
+        method?: string;
+        confidence?: number;
+        paid_for_reason?: string;
+    };
+    duplicate_of_id?: string | null;
+    [key: string]: unknown;
+}
+
 export interface Expense {
     id: string;
     date: string; // YYYY-MM-DD
     store_name: string;
     amount: number;
     currency: string;
-    category_id?: string;
+    category_id?: string | null;
     project_label: string;
-    goal_id?: string;
-    paid_by: string;   // 'PY', 'Kigo'
-    paid_for: string;  // 'Both', 'PY', 'Kigo'
+    goal_id?: string | null;
+    paid_by: string;   // 'PY' | 'Kigo'
+    paid_for: string;  // 'Both' | 'PY' | 'Kigo'
     is_reviewed: boolean;
     is_automated: boolean;
     is_duplicate: boolean;
-    einvoice_id?: string;
-    metadata?: any;
+    is_dismissed?: boolean;
+    reconciliation_status?: ReconciliationStatus;
+    einvoice_id?: string | null;
+    metadata?: ExpenseMetadata;
     categories?: ExpenseCategory;
     created_at: string;
 }
@@ -36,6 +78,7 @@ export interface AASettlement {
         amount: number;
     };
 }
+
 export interface Settlement {
     id: string;
     settlement_date: string;
@@ -43,7 +86,7 @@ export interface Settlement {
     payer: string;   // 'PY', 'Kigo'
     payee: string;   // 'PY', 'Kigo'
     project_label: string;
-    goal_id?: string;
+    goal_id?: string | null;
     notes?: string;
     created_at: string;
 }

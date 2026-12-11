@@ -14,6 +14,10 @@ import {
     Calendar
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import {
+    formatSignedTwd,
+    buildYearRange
+} from "@/lib/expense-helpers";
 
 import { useExpenses } from "@/hooks/useExpenses";
 import { SettlementSummary } from "@/components/expenses/SettlementSummary";
@@ -89,10 +93,19 @@ export default function ExpensesPage() {
 
     const [isListExpanded, setIsListExpanded] = useState(false);
 
+    const yearOptions = React.useMemo(
+        () => buildYearRange(new Date().getFullYear()),
+        []
+    );
+
     // Memoized stats calculation
     const currentMonthExpenses = React.useMemo(() =>
         stats?.currentMonth?.total || 0,
         [stats?.currentMonth?.total]);
+
+    const currentDailyExpenses = React.useMemo(() =>
+        stats?.currentMonth?.dailyTotal ?? currentMonthExpenses,
+        [stats?.currentMonth?.dailyTotal, currentMonthExpenses]);
 
     // Accurate daily average calculation based on selected range
     const daysCount = React.useMemo(() => {
@@ -279,7 +292,7 @@ export default function ExpensesPage() {
                                                             onChange={(e) => setSelectedYear(e.target.value)}
                                                             className="bg-transparent border-none text-sm font-black text-slate-900 outline-none cursor-pointer leading-tight"
                                                         >
-                                                            {[2024, 2025, 2026].map(y => <option key={y} value={y.toString()}>{y}</option>)}
+                                                            {yearOptions.map(y => <option key={y} value={y.toString()}>{y}</option>)}
                                                         </select>
                                                     </div>
                                                     <div className="w-px h-6 bg-gray-100" />
@@ -301,7 +314,7 @@ export default function ExpensesPage() {
                                                         onChange={(e) => setSelectedYear(e.target.value)}
                                                         className="bg-transparent border-none text-sm font-black text-slate-900 outline-none cursor-pointer leading-tight"
                                                     >
-                                                        {[2024, 2025, 2026].map(y => <option key={y} value={y.toString()}>{y} 年度</option>)}
+                                                        {yearOptions.map(y => <option key={y} value={y.toString()}>{y} 年度</option>)}
                                                     </select>
                                                 </div>
                                             )}
@@ -318,7 +331,7 @@ export default function ExpensesPage() {
                                 <StatCard
                                     icon={<TrendingUp className="w-6 h-6" />}
                                     label={`${filterMode === 'month' ? '本月' : filterMode === 'quarter' ? '本季' : '本年'}累積支出`}
-                                    value={`NT$ ${currentMonthExpenses.toLocaleString()}`}
+                                    value={formatSignedTwd(currentMonthExpenses)}
                                     subtext={`期間：${startDate} 至 ${endDate}`}
                                     color="indigo"
                                     change={stats?.comparison !== undefined ? `${stats.comparison > 0 ? '+' : ''}${stats.comparison}%` : undefined}
@@ -327,7 +340,7 @@ export default function ExpensesPage() {
                                 <StatCard
                                     icon={<BarChart3 className="w-6 h-6" />}
                                     label={`${filterMode === 'month' ? '日均' : filterMode === 'quarter' ? '季日均' : '年日均'}支出估算`}
-                                    value={`NT$ ${Math.round(avgDaily).toLocaleString()}`}
+                                    value={formatSignedTwd(Math.round(avgDaily))}
                                     subtext={`基於本期間 ${daysCount} 天支出的平均值`}
                                     color="amber"
                                     loading={isLoading}
@@ -361,7 +374,7 @@ export default function ExpensesPage() {
                                             <div className="flex flex-col">
                                                 <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">{filterMode === 'month' ? '單月' : filterMode === 'quarter' ? '單季' : '年度'}日常生活支出</span>
                                                 <div className="text-3xl font-black text-slate-900 tracking-tighter">
-                                                    NT$ {expenses.filter(e => !e.goal_id).reduce((sum, e) => sum + (Number(e.amount) || 0), 0).toLocaleString()}
+                                                    {formatSignedTwd(currentDailyExpenses)}
                                                 </div>
                                             </div>
                                             <p className="text-xs font-medium text-slate-400 leading-relaxed">
@@ -411,9 +424,14 @@ export default function ExpensesPage() {
 
                     <button
                         onClick={() => setShowAllExpensesModal(true)}
-                        className="flex-shrink-0 flex items-center gap-4 px-10 py-6 bg-white hover:bg-indigo-50 text-slate-900 rounded-[2rem] font-black text-lg transition-all shadow-2xl shadow-indigo-500/20 active:scale-95 group"
+                        className="flex-shrink-0 flex items-center gap-4 px-10 py-6 bg-white hover:bg-indigo-50 text-slate-900 rounded-[2rem] font-black text-lg transition-all shadow-2xl shadow-indigo-500/20 active:scale-95 group relative"
                     >
-                        管理交易明細
+                        <span>管理交易明細</span>
+                        {unreviewed.length > 0 && (
+                            <span className="bg-amber-500 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-sm">
+                                {unreviewed.length} 待確認
+                            </span>
+                        )}
                         <div className="w-8 h-8 rounded-full bg-indigo-600 text-white flex items-center justify-center group-hover:translate-x-1 transition-transform">
                             <ChevronRight className="w-5 h-5" />
                         </div>

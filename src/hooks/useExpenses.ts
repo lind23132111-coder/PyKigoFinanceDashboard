@@ -164,6 +164,7 @@ export function useExpenses() {
         try {
             const [
                 mergedRecentData,
+                unreviewedData,
                 settlementData,
                 statsData
             ] = await Promise.all([
@@ -178,6 +179,7 @@ export function useExpenses() {
                     sortOrder: 'descending',
                     paid_for: paidForFilter
                 }),
+                getExpenses({ is_reviewed: false, limit: 200 }),
                 import("@/app/actions/expenses").then(m => m.getSettlementStatus(
                     activeTab === 'all' ? undefined : (isProjectTab ? undefined : activeTab),
                     isProjectTab ? activeTab : undefined
@@ -193,6 +195,7 @@ export function useExpenses() {
             ]);
 
             setExpenses(mergedRecentData);
+            setUnreviewed(unreviewedData);
             setSettlement(settlementData.current);
             setSettlementHistory(settlementData.history);
             setStats(statsData);

@@ -3,6 +3,34 @@
 import { supabase } from "@/lib/supabase";
 import { Expense, ExpenseCategory, Settlement } from "@/types/expenses";
 import { toHalfWidth } from "@/lib/utils";
+import {
+    parseAndValidateExpenseAmount,
+    computePercentChange
+} from "@/lib/expense-helpers";
+
+function isMissingV3ColumnError(error: any): boolean {
+    const msg = String(error?.message || error?.details || "");
+    return msg.includes("is_dismissed") || msg.includes("get_split_settlement_summary");
+}
+
+async function fetchAllRows<T>(
+    buildQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>
+): Promise<{ data: T[]; error: any }> {
+    const pageSize = 1000;
+    const all: T[] = [];
+    let offset = 0;
+
+    while (true) {
+        const { data, error } = await buildQuery(offset, offset + pageSize - 1);
+        if (error) return { data: all, error };
+        if (!data || data.length === 0) break;
+        all.push(...data);
+        if (data.length < pageSize) break;
+        offset += pageSize;
+    }
+
+    return { data: all, error: null };
+}
 
 export async function getExpenses(filters?: {
     project_label?: string,
@@ -86,41 +114,48 @@ export async function getExpenses(filters?: {
         return filtered as any[];
     }
 
-    let query = supabase
-        .from('expenses')
-        .select('*, categories:expense_categories(*)');
+    const runQuery = (includeDismissedFilter: boolean) => {
+        let query = supabase
+            .from('expenses')
+            .select('*, categories:expense_categories(*)');
 
-    if (filters?.startDate) {
-        query = query.gte('date', filters.startDate);
-    }
-    if (filters?.endDate) {
-        query = query.lte('date', filters.endDate);
-    }
+        if (includeDismissedFilter) {
+            query = query.eq('is_dismissed', false);
+        }
+        if (filters?.startDate) {
+            query = query.gte('date', filters.startDate);
+        }
+        if (filters?.endDate) {
+            query = query.lte('date', filters.endDate);
+        }
 
-    if (filters?.project_label && filters.project_label !== 'all') {
-        query = query.eq('project_label', filters.project_label);
-    }
-    if (filters?.goal_id) {
-        query = query.eq('goal_id', filters.goal_id);
-    }
-    if (filters?.paid_for && filters.paid_for !== 'Both') {
-        query = query.eq('paid_for', filters.paid_for);
-    }
-    if (filters?.is_reviewed !== undefined) {
-        query = query.eq('is_reviewed', filters.is_reviewed);
-    }
+        if (filters?.project_label && filters.project_label !== 'all') {
+            query = query.eq('project_label', filters.project_label);
+        }
+        if (filters?.goal_id) {
+            query = query.eq('goal_id', filters.goal_id);
+        }
+        if (filters?.paid_for && filters.paid_for !== 'Both') {
+            query = query.eq('paid_for', filters.paid_for);
+        }
+        if (filters?.is_reviewed !== undefined) {
+            query = query.eq('is_reviewed', filters.is_reviewed);
+        }
 
-    // Apply sorting
-    const sortBy = filters?.sortBy || 'date';
-    const sortOrder = filters?.sortOrder || 'descending';
-    query = query.order(sortBy, { ascending: sortOrder === 'ascending' });
+        const sortBy = filters?.sortBy || 'date';
+        const sortOrder = filters?.sortOrder || 'descending';
+        query = query.order(sortBy, { ascending: sortOrder === 'ascending' });
 
-    // Apply limit
-    if (filters?.limit) {
-        query = query.limit(filters.limit);
+        if (filters?.limit) {
+            query = query.limit(filters.limit);
+        }
+        return query;
+    };
+
+    let { data, error } = await runQuery(true);
+    if (error && isMissingV3ColumnError(error)) {
+        ({ data, error } = await runQuery(false));
     }
-
-    const { data, error } = await query;
     if (error) throw error;
     return data as Expense[];
 }
@@ -173,9 +208,8 @@ export async function mergeCategories(sourceId: string, targetId: string) {
 }
 
 export async function createExpense(expense: Partial<Expense>) {
-    // Ensure amount is a number and valid
-    const amount = Number(expense.amount);
-    if (isNaN(amount)) throw new Error("Invalid amount");
+    // Allow negative refunds/cashbacks, reject 0 or NaN
+    const amount = parseAndValidateExpenseAmount(expense.amount);
 
     // Sanitize UUIDs: convert empty strings to null
     const sanitizedExpense = {
@@ -191,9 +225,14 @@ export async function createExpense(expense: Partial<Expense>) {
 }
 
 export async function updateExpense(id: string, updates: Partial<Expense>) {
+    const validatedAmount = updates.amount !== undefined
+        ? parseAndValidateExpenseAmount(updates.amount)
+        : undefined;
+
     // Sanitize UUIDs: convert empty strings to null
     const sanitizedUpdates = {
         ...updates,
+        ...(validatedAmount !== undefined ? { amount: validatedAmount } : {}),
         goal_id: updates.goal_id === '' ? null : updates.goal_id,
         category_id: updates.category_id === '' ? null : updates.category_id
     };
@@ -204,17 +243,73 @@ export async function updateExpense(id: string, updates: Partial<Expense>) {
 }
 
 export async function deleteExpense(id: string) {
+    // Soft-dismiss automated records to preserve idempotency with ingestion_sources
+    const { data: existing } = await supabase
+        .from('expenses')
+        .select('is_automated')
+        .eq('id', id)
+        .maybeSingle();
+
+    if (existing?.is_automated) {
+        const { error: dismissError } = await supabase
+            .from('expenses')
+            .update({ is_dismissed: true, is_reviewed: false })
+            .eq('id', id);
+        if (!dismissError) return;
+        if (!isMissingV3ColumnError(dismissError)) throw dismissError;
+    }
+
     const { error } = await supabase.from('expenses').delete().eq('id', id);
     if (error) throw error;
 }
 
 export async function deleteExpenses(ids: string[]) {
-    const { error } = await supabase.from('expenses').delete().in('id', ids);
-    if (error) throw error;
+    if (ids.length === 0) return;
+    const { data: rows } = await supabase
+        .from('expenses')
+        .select('id, is_automated')
+        .in('id', ids);
+
+    const autoIds = (rows || []).filter(r => r.is_automated).map(r => r.id);
+    const manualIds = (rows || []).filter(r => !r.is_automated).map(r => r.id);
+
+    if (autoIds.length > 0) {
+        const { error: dismissError } = await supabase
+            .from('expenses')
+            .update({ is_dismissed: true, is_reviewed: false })
+            .in('id', autoIds);
+        if (dismissError) {
+            if (isMissingV3ColumnError(dismissError)) {
+                manualIds.push(...autoIds);
+            } else {
+                throw dismissError;
+            }
+        }
+    }
+
+    if (manualIds.length > 0) {
+        const { error } = await supabase.from('expenses').delete().in('id', manualIds);
+        if (error) throw error;
+    }
 }
 
 export async function cleanUnreviewedExpenses() {
-    const { error } = await supabase.from('expenses').delete().eq('is_reviewed', false);
+    // Soft-dismiss automated unreviewed items; hard-delete manual unreviewed items
+    const { error: dismissError } = await supabase
+        .from('expenses')
+        .update({ is_dismissed: true })
+        .eq('is_reviewed', false)
+        .eq('is_automated', true);
+
+    if (dismissError && !isMissingV3ColumnError(dismissError)) {
+        throw dismissError;
+    }
+
+    const deleteQuery = dismissError
+        ? supabase.from('expenses').delete().eq('is_reviewed', false)
+        : supabase.from('expenses').delete().eq('is_reviewed', false).eq('is_automated', false);
+
+    const { error } = await deleteQuery;
     if (error) throw error;
 }
 
@@ -305,19 +400,55 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
         };
     }
 
-    // 1. Get ALL-TIME raw expenses data for Net Balance
-    // Optimized: We only need sums, but grouping by payer/recipient is tricky in simple select
-    // For now, we fetch ONLY necessary columns to reduce payload
-    let totalQuery = supabase.from('expenses').select('amount, paid_by, paid_for').eq('is_reviewed', true);
-    // 1 & 2. Get ALL-TIME raw expenses and settlements in parallel
-    let setlQuery = supabase.from('settlements').select('amount, payer, payee');
-    if (project_label && project_label !== 'all') setlQuery = setlQuery.eq('project_label', project_label);
-    if (goal_id) setlQuery = setlQuery.eq('goal_id', goal_id);
+    // 1. Prefer DB-side aggregation RPC (eliminates PostgREST 1,000-row silent truncation)
+    const rpcRes = await supabase.rpc('get_split_settlement_summary', {
+        p_project_label: project_label && project_label !== 'all' ? project_label : null,
+        p_goal_id: goal_id || null
+    });
 
-    const [expRes, setlRes] = await Promise.all([
-        totalQuery,
-        setlQuery
-    ]);
+    if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
+        const row = rpcRes.data[0];
+        const totalPYCredit_AllTime = Number(row.py_credit) || 0;
+        const totalPYDebit_AllTime = Number(row.py_debit) || 0;
+        const settledAmountByPY = Number(row.settled_by_py) || 0;
+        const settledAmountByKigo = Number(row.settled_by_kigo) || 0;
+
+        const baseBalance = totalPYCredit_AllTime - totalPYDebit_AllTime;
+        const currentBalance = baseBalance + settledAmountByPY - settledAmountByKigo;
+
+        return {
+            py_credit: totalPYCredit_AllTime,
+            py_debit: totalPYDebit_AllTime,
+            net_balance: currentBalance,
+            base_balance: baseBalance,
+            settled_total: settledAmountByPY + settledAmountByKigo,
+            summary: currentBalance > 0 ? "Kigo 應給付 PY" : currentBalance < 0 ? "PY 應給付 Kigo" : "雙方互不相欠",
+            abs_balance: Math.abs(currentBalance)
+        };
+    }
+
+    // Fallback (if V3 RPC not applied yet): paginated fetch to still prevent 1,000-row truncation
+    const fetchExpensesPaginated = (includeDismissed: boolean) =>
+        fetchAllRows<{ amount: number; paid_by: string; paid_for: string }>((from, to) => {
+            let q = supabase
+                .from('expenses')
+                .select('amount, paid_by, paid_for')
+                .eq('is_reviewed', true);
+            if (includeDismissed) q = q.eq('is_dismissed', false);
+            return q.range(from, to);
+        });
+
+    let expRes = await fetchExpensesPaginated(true);
+    if (expRes.error && isMissingV3ColumnError(expRes.error)) {
+        expRes = await fetchExpensesPaginated(false);
+    }
+
+    const setlRes = await fetchAllRows<{ amount: number; payer: string; payee: string }>((from, to) => {
+        let q = supabase.from('settlements').select('amount, payer, payee');
+        if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+        if (goal_id) q = q.eq('goal_id', goal_id);
+        return q.range(from, to);
+    });
 
     const allExpData = expRes.data || [];
     const pastSetl = setlRes.data || [];
@@ -377,13 +508,20 @@ export async function getExpensesSummary(filters?: {
         return { total: 15600, categoryBreakdown: {} };
     }
 
-    let query = supabase.from('expenses').select('amount, category_id, is_automated').eq('is_reviewed', true);
-    if (filters?.startDate) query = query.gte('date', filters.startDate);
-    if (filters?.endDate) query = query.lte('date', filters.endDate);
-    if (filters?.project_label && filters.project_label !== 'all') query = query.eq('project_label', filters.project_label);
-    if (filters?.goal_id) query = query.eq('goal_id', filters.goal_id);
+    const runSummary = (includeDismissed: boolean) => {
+        let query = supabase.from('expenses').select('amount, category_id, is_automated').eq('is_reviewed', true);
+        if (includeDismissed) query = query.eq('is_dismissed', false);
+        if (filters?.startDate) query = query.gte('date', filters.startDate);
+        if (filters?.endDate) query = query.lte('date', filters.endDate);
+        if (filters?.project_label && filters.project_label !== 'all') query = query.eq('project_label', filters.project_label);
+        if (filters?.goal_id) query = query.eq('goal_id', filters.goal_id);
+        return query;
+    };
 
-    const { data, error } = await query;
+    let { data, error } = await runSummary(true);
+    if (error && isMissingV3ColumnError(error)) {
+        ({ data, error } = await runSummary(false));
+    }
     if (error) throw error;
 
     const breakdown: Record<string, number> = {};
@@ -391,7 +529,7 @@ export async function getExpensesSummary(filters?: {
     let count = 0;
     let automatedCount = 0;
 
-    data.forEach(e => {
+    (data || []).forEach(e => {
         const amt = Number(e.amount);
         total += amt;
         count++;
@@ -446,10 +584,10 @@ export async function deleteSettlement(id: string) {
 }
 
 export async function createExpenses(expenses: Partial<Expense>[]) {
-    // Sanitize all items
+    // Sanitize all items — preserve negative signs for refunds/cashbacks, reject 0
     const sanitized = expenses.map(exp => ({
         ...exp,
-        amount: Math.max(0, Number(exp.amount) || 0),
+        amount: parseAndValidateExpenseAmount(exp.amount),
         goal_id: exp.goal_id === '' ? null : exp.goal_id,
         category_id: exp.category_id === '' ? null : exp.category_id,
         is_duplicate: !!exp.is_duplicate,
@@ -481,11 +619,23 @@ export async function processAIImport(content: string, type: 'text' | 'csv' | 'c
     const fortyFiveDaysAgo = new Date();
     fortyFiveDaysAgo.setDate(fortyFiveDaysAgo.getDate() - 45);
 
-    const [{ data: existingExpenses }, { data: categories }] = await Promise.all([
-        supabase
+    const fetchRecentForDedup = async () => {
+        let res = await supabase
             .from('expenses')
             .select('id, amount, date, store_name')
-            .gte('date', fortyFiveDaysAgo.toISOString().split('T')[0]),
+            .eq('is_dismissed', false)
+            .gte('date', fortyFiveDaysAgo.toISOString().split('T')[0]);
+        if (res.error && isMissingV3ColumnError(res.error)) {
+            res = await supabase
+                .from('expenses')
+                .select('id, amount, date, store_name')
+                .gte('date', fortyFiveDaysAgo.toISOString().split('T')[0]);
+        }
+        return res;
+    };
+
+    const [{ data: existingExpenses }, { data: categories }] = await Promise.all([
+        fetchRecentForDedup(),
         supabase
             .from('expense_categories')
             .select('id, name')
@@ -500,44 +650,50 @@ export async function processAIImport(content: string, type: 'text' | 'csv' | 'c
     // Internal Helper: Process raw items (from AI or Regex) into finalized expense objects
     const finalizeItems = (rawItems: any[]) => {
         const recentHistory = existingExpenses || [];
-        return rawItems.map((item: any) => {
-            const amount = Math.abs(Number(typeof item.amount === 'string' ? item.amount.replace(/,/g, '') : item.amount)) || 0;
-            const itemDate = item.date || new Date().toISOString().split('T')[0];
-            const cleanName = toHalfWidth((item.store_name || '未知商店').trim());
+        return rawItems
+            .map((item: any) => {
+                const rawAmount = typeof item.amount === 'string'
+                    ? Number(item.amount.replace(/,/g, '').trim())
+                    : Number(item.amount);
+                if (!Number.isFinite(rawAmount) || rawAmount === 0) return null;
+                const amount = rawAmount;
+                const itemDate = item.date || new Date().toISOString().split('T')[0];
+                const cleanName = toHalfWidth((item.store_name || '未知商店').trim());
 
-            // Find matching category
-            const matchedCategory = categories?.find(c =>
-                c.name === item.category_hint ||
-                cleanName.includes(c.name)
-            );
+                // Find matching category
+                const matchedCategory = categories?.find(c =>
+                    c.name === item.category_hint ||
+                    cleanName.includes(c.name)
+                );
 
-            // Deduplication Logic
-            const duplicate = recentHistory.find(prev => {
-                const sameAmount = Math.abs(prev.amount - amount) < 1;
-                const sameDate = prev.date === itemDate;
-                const prevName = (prev.store_name || "").toLowerCase();
-                const currName = cleanName.toLowerCase();
-                const similarName = prevName.includes(currName) || currName.includes(prevName);
-                const nearDate = Math.abs(new Date(prev.date).getTime() - new Date(itemDate).getTime()) <= 86400000;
+                // Deduplication Logic (same sign + same amount)
+                const duplicate = recentHistory.find(prev => {
+                    const sameAmount = Math.abs(prev.amount - amount) < 1 && Math.sign(prev.amount) === Math.sign(amount);
+                    const sameDate = prev.date === itemDate;
+                    const prevName = (prev.store_name || "").toLowerCase();
+                    const currName = cleanName.toLowerCase();
+                    const similarName = prevName.includes(currName) || currName.includes(prevName);
+                    const nearDate = Math.abs(new Date(prev.date).getTime() - new Date(itemDate).getTime()) <= 86400000;
 
-                return sameAmount && (sameDate || (similarName && nearDate));
-            });
+                    return sameAmount && (sameDate || (similarName && nearDate));
+                });
 
-            return {
-                store_name: duplicate?.store_name || cleanName,
-                amount,
-                date: itemDate,
-                category_id: matchedCategory?.id || null,
-                is_duplicate: !!duplicate,
-                metadata: {
-                    original_text: content.substring(0, 200),
-                    is_duplicate_logic: !!duplicate,
-                    duplicate_of_id: duplicate?.id || null,
-                    ai_suggested_category: item.category_hint,
-                    import_method: item.import_method || "AI"
-                }
-            };
-        });
+                return {
+                    store_name: duplicate?.store_name || cleanName,
+                    amount,
+                    date: itemDate,
+                    category_id: matchedCategory?.id || null,
+                    is_duplicate: !!duplicate,
+                    metadata: {
+                        original_text: content.substring(0, 200),
+                        is_duplicate_logic: !!duplicate,
+                        duplicate_of_id: duplicate?.id || null,
+                        ai_suggested_category: item.category_hint,
+                        import_method: item.import_method || "AI"
+                    }
+                };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
     };
 
     // Fallback Regex Parser for multiple bank formats
@@ -652,6 +808,7 @@ export async function getExpenseStats(
         return {
             currentMonth: {
                 total: 14264,
+                dailyTotal: 14264,
                 startDate,
                 endDate,
                 categories: [
@@ -693,46 +850,60 @@ export async function getExpenseStats(
         const prevStartStr = prevStart?.toISOString().split('T')[0];
         const prevEndStr = prevEnd?.toISOString().split('T')[0];
 
-        // Current Period Query
-        let currentQuery = supabase.from('expenses').select('amount, category_id').eq('is_reviewed', true);
-        if (startDate && endDate) {
-            currentQuery = currentQuery.gte('date', startDate).lte('date', endDate);
+        // Paginated queries (eliminates PostgREST 1,000-row cap) with V3 is_dismissed fallback
+        const fetchPeriod = async (includeDismissed: boolean) => {
+            const currentRes = await fetchAllRows<{ amount: number; category_id: string; goal_id: string | null }>((from, to) => {
+                let q = supabase.from('expenses').select('amount, category_id, goal_id').eq('is_reviewed', true);
+                if (includeDismissed) q = q.eq('is_dismissed', false);
+                if (startDate && endDate) q = q.gte('date', startDate).lte('date', endDate);
+                if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+                if (goal_id) q = q.eq('goal_id', goal_id);
+                if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
+                return q.range(from, to);
+            });
+            if (currentRes.error) return { currentRes, allTimeRes: { data: [], error: null }, prevRes: { data: [], error: null } };
+
+            const allTimeRes = await fetchAllRows<{ amount: number }>((from, to) => {
+                let q = supabase.from('expenses').select('amount').eq('is_reviewed', true);
+                if (includeDismissed) q = q.eq('is_dismissed', false);
+                if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+                if (goal_id) q = q.eq('goal_id', goal_id);
+                if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
+                return q.range(from, to);
+            });
+
+            const prevRes = prevStartStr && prevEndStr
+                ? await fetchAllRows<{ amount: number }>((from, to) => {
+                    let q = supabase.from('expenses').select('amount').gte('date', prevStartStr).lte('date', prevEndStr).eq('is_reviewed', true);
+                    if (includeDismissed) q = q.eq('is_dismissed', false);
+                    if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+                    if (goal_id) q = q.eq('goal_id', goal_id);
+                    if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
+                    return q.range(from, to);
+                })
+                : { data: [], error: null };
+
+            return { currentRes, allTimeRes, prevRes };
+        };
+
+        let { currentRes, allTimeRes, prevRes } = await fetchPeriod(true);
+        if (currentRes.error && isMissingV3ColumnError(currentRes.error)) {
+            ({ currentRes, allTimeRes, prevRes } = await fetchPeriod(false));
         }
-        if (project_label && project_label !== 'all') currentQuery = currentQuery.eq('project_label', project_label);
-        if (goal_id) currentQuery = currentQuery.eq('goal_id', goal_id);
-        if (paid_for && paid_for !== 'Both') currentQuery = currentQuery.eq('paid_for', paid_for);
-
-        // All-Time Total for Goal Progress
-        let allTimeQuery = supabase.from('expenses').select('amount').eq('is_reviewed', true);
-        if (project_label && project_label !== 'all') allTimeQuery = allTimeQuery.eq('project_label', project_label);
-        if (goal_id) allTimeQuery = allTimeQuery.eq('goal_id', goal_id);
-        if (paid_for && paid_for !== 'Both') allTimeQuery = allTimeQuery.eq('paid_for', paid_for);
-
-        // Previous Period Query
-        let prevRes: any = { data: [] };
-        if (prevStartStr && prevEndStr) {
-            let prevQuery = supabase.from('expenses').select('amount').gte('date', prevStartStr).lte('date', prevEndStr).eq('is_reviewed', true);
-            if (project_label && project_label !== 'all') prevQuery = prevQuery.eq('project_label', project_label);
-            if (goal_id) prevQuery = prevQuery.eq('goal_id', goal_id);
-            if (paid_for && paid_for !== 'Both') prevQuery = prevQuery.eq('paid_for', paid_for);
-            prevRes = await prevQuery;
-        }
-
-        const [currentRes, allTimeRes] = await Promise.all([
-            currentQuery,
-            allTimeQuery
-        ]);
 
         const currentData = currentRes.data || [];
         const allTimeData = allTimeRes.data || [];
         const prevData = prevRes.data || [];
 
-        const currentTotal = currentData.reduce((s: number, e: { amount: number }) => s + (Number(e.amount) || 0), 0);
-        const allTimeTotal = allTimeData.reduce((s: number, e: { amount: number }) => s + (Number(e.amount) || 0), 0);
-        const prevTotal = prevData.reduce((s: number, e: { amount: number }) => s + (Number(e.amount) || 0), 0);
+        const currentTotal = currentData.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+        const dailyTotal = currentData
+            .filter(e => !e.goal_id)
+            .reduce((s, e) => s + (Number(e.amount) || 0), 0);
+        const allTimeTotal = allTimeData.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+        const prevTotal = prevData.reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
         const categoryGroups = new Map<string, { name: string, amount: number, color: string }>();
-        currentData.forEach((e: { amount: number, category_id: string }) => {
+        currentData.forEach((e) => {
             const cat = catMap.get(e.category_id);
             const name = cat?.name || '其他';
             const color = cat?.color || '#94a3b8';
@@ -746,13 +917,13 @@ export async function getExpenseStats(
         });
 
         const categoryStats = Array.from(categoryGroups.values()).sort((a, b) => b.amount - a.amount);
-        const comparison = prevTotal === 0 ? 0 : ((currentTotal - prevTotal) / prevTotal) * 100;
+        const comparison = computePercentChange(currentTotal, prevTotal);
 
         return {
-            currentMonth: { total: currentTotal, startDate, endDate, categories: categoryStats, month: startDate?.slice(0, 7) || "" },
+            currentMonth: { total: currentTotal, dailyTotal, startDate, endDate, categories: categoryStats, month: startDate?.slice(0, 7) || "" },
             prevMonth: { total: prevTotal },
             allTimeTotal,
-            comparison: parseFloat(comparison.toFixed(1))
+            comparison
         };
     } catch (err: any) {
         console.error("Stats Error:", err);

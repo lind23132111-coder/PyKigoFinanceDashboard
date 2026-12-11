@@ -15,6 +15,7 @@ import {
     Receipt
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { parseAndValidateExpenseAmount } from "@/lib/expense-helpers";
 import { Expense, ExpenseCategory } from "@/types/expenses";
 import {
     getExpenses,
@@ -277,15 +278,22 @@ export function ExpenseEntryModal({ onClose, categories, goals, onSubmit, onSubm
     });
 
     const handleFormSubmit = async () => {
-        if (!payload.amount || !payload.store_name) {
-            alert("請填寫金額與項目名稱");
+        if (!payload.store_name.trim()) {
+            alert("請填寫項目名稱");
+            return;
+        }
+        let validatedAmount: number;
+        try {
+            validatedAmount = parseAndValidateExpenseAmount(payload.amount);
+        } catch (err: any) {
+            alert(err?.message || "請填寫有效金額（不可為 0）");
             return;
         }
         setIsSubmitting(true);
         try {
             await onSubmit({
                 ...payload,
-                amount: Number(payload.amount),
+                amount: validatedAmount,
                 project_label: payload.goal_id ? 'goal' : 'general'
             });
         } catch (error: any) {
@@ -321,7 +329,7 @@ export function ExpenseEntryModal({ onClose, categories, goals, onSubmit, onSubm
                             />
                         </div>
                         <div className="col-span-2 sm:col-span-1 space-y-1.5">
-                            <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">金額 (NT$)</label>
+                            <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">金額 (NT$，刷退可填負數)</label>
                             <input
                                 type="number"
                                 placeholder="0"

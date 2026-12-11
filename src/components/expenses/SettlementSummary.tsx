@@ -14,6 +14,7 @@ import {
     Layers
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { formatSignedCurrency } from "@/lib/expense-helpers";
 
 /**
  * Settlement Summary Card
@@ -73,11 +74,11 @@ export const SettlementSummary = memo(function SettlementSummary({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="bg-white/5 p-4 rounded-3xl border border-white/10 backdrop-blur-md">
                         <div className="text-[10px] font-black text-slate-500 uppercase mb-1 tracking-widest text-center sm:text-left">PY 墊付</div>
-                        <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">${settlement.py_credit.toLocaleString()}</div>
+                        <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">{formatSignedCurrency(settlement.py_credit, "$")}</div>
                     </div>
                     <div className="bg-white/5 p-4 rounded-3xl border border-white/10 backdrop-blur-md">
                         <div className="text-[10px] font-black text-slate-500 uppercase mb-1 tracking-widest text-center sm:text-left">Kigo 墊付</div>
-                        <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">${settlement.py_debit.toLocaleString()}</div>
+                        <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">{formatSignedCurrency(settlement.py_debit, "$")}</div>
                     </div>
                 </div>
 

@@ -1,6 +1,7 @@
 "use server";
 
 import { supabase } from "@/lib/supabase";
+import { clampProgressPercent } from "@/lib/expense-helpers";
 
 // ─────────────────────────────────────────────────────────────────
 // DEMO MODE MOCK DATA
@@ -30,12 +31,24 @@ const DEMO_ASSETS = [
 export async function getGoalsWithProgress() {
     if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") return DEMO_GOALS;
 
-    // Parallelize all 4 initial queries
-    const [goalsRes, snapshotsRes, expRes] = await Promise.all([
+    const [goalsRes, snapshotsRes] = await Promise.all([
         supabase.from('goals').select(`*, goal_asset_mapping (asset_id)`).order('category', { ascending: false }).order('priority', { ascending: true }),
-        supabase.from('snapshots').select('id').not('period_name', 'like', 'ARCHIVE%').order('created_at', { ascending: false }).limit(1),
-        supabase.from('expenses').select('goal_id, amount').eq('is_reviewed', true).not('goal_id', 'is', null)
+        supabase.from('snapshots').select('id').not('period_name', 'like', 'ARCHIVE%').order('created_at', { ascending: false }).limit(1)
     ]);
+
+    let expRes = await supabase
+        .from('expenses')
+        .select('goal_id, amount')
+        .eq('is_reviewed', true)
+        .eq('is_dismissed', false)
+        .not('goal_id', 'is', null);
+    if (expRes.error && String(expRes.error.message || '').includes('is_dismissed')) {
+        expRes = await supabase
+            .from('expenses')
+            .select('goal_id, amount')
+            .eq('is_reviewed', true)
+            .not('goal_id', 'is', null);
+    }
 
     const { data: goals, error: goalsError } = goalsRes;
     const { data: latestSnapshots } = snapshotsRes;
@@ -77,7 +90,7 @@ export async function getGoalsWithProgress() {
         return {
             ...goal,
             current_funding: totalProgressAmount, // This reflects the total 'allocated' amount (cash + spent)
-            progress: Math.min(progress, 100),
+            progress: clampProgressPercent(progress),
             meta: { cash_balance: current_funding, spent_balance: spentAmount }
         };
     }).sort((a: any, b: any) => {

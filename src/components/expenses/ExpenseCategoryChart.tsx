@@ -2,6 +2,10 @@
 
 import React, { useMemo } from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip } from 'recharts';
+import {
+    formatSignedTwd,
+    partitionCategoryChartData
+} from "@/lib/expense-helpers";
 
 interface CategoryData {
     name: string;
@@ -20,12 +24,12 @@ const CustomTooltip = ({ active, payload }: any) => {
             <div className="bg-slate-900/90 backdrop-blur-xl border border-white/10 p-4 rounded-2xl shadow-2xl">
                 <p className="text-[10px] font-black text-slate-400 tracking-widest uppercase mb-1">{payload[0].name}</p>
                 <p className="text-xl font-black text-white">
-                    NT$ {payload[0].value.toLocaleString()}
+                    {formatSignedTwd(payload[0].value)}
                 </p>
                 <div className="w-full bg-white/10 h-1 rounded-full mt-2 overflow-hidden">
                     <div
                         className="h-full bg-indigo-500 rounded-full"
-                        style={{ width: `${payload[0].payload.percent * 100}%` }}
+                        style={{ width: `${(payload[0].payload.percent || 0) * 100}%` }}
                     />
                 </div>
             </div>
@@ -35,12 +39,12 @@ const CustomTooltip = ({ active, payload }: any) => {
 };
 
 const CustomLegend = ({ payload }: any) => {
-    const total = payload.reduce((sum: number, entry: any) => sum + entry.payload.amount, 0);
+    const total = (payload || []).reduce((sum: number, entry: any) => sum + (Number(entry.payload?.amount) || 0), 0);
 
     return (
         <div className="grid grid-cols-2 gap-x-6 gap-y-3 mt-4">
-            {payload.map((entry: any, index: number) => {
-                const percent = total > 0 ? (entry.payload.amount / total) * 100 : 0;
+            {(payload || []).map((entry: any, index: number) => {
+                const percent = total > 0 ? ((Number(entry.payload?.amount) || 0) / total) * 100 : 0;
                 return (
                     <div key={`item-${index}`} className="flex items-center gap-2 group cursor-pointer">
                         <div
@@ -63,10 +67,7 @@ const CustomLegend = ({ payload }: any) => {
 };
 
 export function ExpenseCategoryChart({ data, loading }: ExpenseCategoryChartProps) {
-    const chartData = useMemo(() => {
-        if (!data || data.length === 0) return [];
-        return data;
-    }, [data]);
+    const partitioned = useMemo(() => partitionCategoryChartData(data), [data]);
 
     if (loading) {
         return (
@@ -80,7 +81,7 @@ export function ExpenseCategoryChart({ data, loading }: ExpenseCategoryChartProp
         );
     }
 
-    if (chartData.length === 0) {
+    if (!partitioned.hasAnyData) {
         return (
             <div className="flex flex-col items-center justify-center h-[300px] border-2 border-dashed border-gray-100 rounded-[2rem] bg-gray-50/50">
                 <div className="w-12 h-12 bg-gray-100 rounded-2xl flex items-center justify-center mb-4">
@@ -91,13 +92,28 @@ export function ExpenseCategoryChart({ data, loading }: ExpenseCategoryChartProp
         );
     }
 
+    // All-negative / refund-only period: avoid empty Recharts Pie while still displaying net credit
+    if (partitioned.pieData.length === 0) {
+        return (
+            <div className="flex flex-col items-center justify-center h-[300px] border-2 border-dashed border-emerald-100 rounded-[2rem] bg-emerald-50/40 px-6 text-center">
+                <span className="text-[10px] font-black text-emerald-600 uppercase tracking-[0.2em] mb-2">本期淨折抵／刷退</span>
+                <div className="text-3xl font-black text-emerald-700 tracking-tighter">
+                    {formatSignedTwd(partitioned.netTotal)}
+                </div>
+                <p className="text-xs font-bold text-emerald-600/70 mt-2">
+                    本期無正額支出分類，僅含刷退／回饋項目
+                </p>
+            </div>
+        );
+    }
+
     return (
         <div className="w-full h-full min-h-[350px] flex flex-col">
             <div className="flex-1 min-h-[250px] relative">
                 <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
                         <Pie
-                            data={chartData}
+                            data={partitioned.pieData}
                             cx="50%"
                             cy="50%"
                             innerRadius={60}
@@ -106,7 +122,7 @@ export function ExpenseCategoryChart({ data, loading }: ExpenseCategoryChartProp
                             dataKey="amount"
                             stroke="none"
                         >
-                            {chartData.map((entry, index) => (
+                            {partitioned.pieData.map((entry, index) => (
                                 <Cell key={`cell-${index}`} fill={entry.color} />
                             ))}
                         </Pie>
@@ -115,14 +131,20 @@ export function ExpenseCategoryChart({ data, loading }: ExpenseCategoryChartProp
                     </PieChart>
                 </ResponsiveContainer>
 
-                {/* Center Balance Label */}
+                {/* Center Net Balance Label */}
                 <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 mt-[-40px] text-center pointer-events-none">
                     <div className="text-[10px] font-black text-slate-400 tracking-[0.2em] uppercase mb-1">Total</div>
                     <div className="text-xl font-black text-slate-900 tracking-tighter">
-                        {chartData.reduce((acc, curr) => acc + curr.amount, 0).toLocaleString()}
+                        {partitioned.netTotal.toLocaleString()}
                     </div>
                 </div>
             </div>
+
+            {partitioned.creditTotal < 0 && (
+                <div className="text-center text-[11px] font-bold text-emerald-600 mt-1">
+                    含刷退／回饋折抵 {formatSignedTwd(partitioned.creditTotal)}
+                </div>
+            )}
         </div>
     );
 }

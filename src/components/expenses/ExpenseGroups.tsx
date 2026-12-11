@@ -5,13 +5,17 @@ import {
     Receipt,
     Trash2,
     ChevronRight,
+    ChevronDown,
     Calendar,
     X,
     PenLine,
     Target,
-    Settings2
+    Settings2,
+    AlertTriangle,
+    Sparkles
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { formatSignedTwd } from "@/lib/expense-helpers";
 import { Expense } from "@/types/expenses";
 import {
     getExpenses,
@@ -64,7 +68,10 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     onStageUpdate?: (fields: any) => void,
     stagedFields?: any
 }) {
+    const [showItems, setShowItems] = useState(false);
     const isUnconfirmed = !item.is_reviewed;
+    const isRefund = Number(item.amount) < 0;
+    const lineItems = Array.isArray(item.metadata?.items) ? item.metadata.items : [];
     const currentFields = {
         store_name: item.store_name,
         category_id: item.category_id || '',
@@ -122,7 +129,7 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                         <Receipt className="w-4 h-4 text-gray-300 group-hover:text-indigo-500" />
                     </div>
                     <div>
-                        <div className="flex items-center gap-2 flex-grow">
+                        <div className="flex items-center gap-2 flex-wrap">
                             <input
                                 type="text"
                                 value={currentFields.store_name}
@@ -137,12 +144,46 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                             {isUnconfirmed && (
                                 <span className="bg-amber-100 text-amber-700 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider uppercase flex-shrink-0">待確認</span>
                             )}
+                            {item.is_duplicate && (
+                                <span
+                                    className="inline-flex items-center gap-1 bg-rose-50 text-rose-600 text-[10px] font-black px-2 py-0.5 rounded-full border border-rose-200 tracking-wider uppercase flex-shrink-0"
+                                    title={item.metadata?.duplicate_of_id ? `與現有紀錄疑似重複 (#${String(item.metadata.duplicate_of_id).substring(0, 6)})` : "偵測到疑似重複的現有支出"}
+                                >
+                                    <AlertTriangle className="w-2.5 h-2.5" /> DUP
+                                </span>
+                            )}
+                            {isRefund && (
+                                <span className="bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider flex-shrink-0">刷退/回饋</span>
+                            )}
+                            {item.reconciliation_status === 'provisional' && (
+                                <span className="bg-sky-50 text-sky-700 border border-sky-200 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider flex-shrink-0">待月結對帳</span>
+                            )}
+                            {item.metadata?.invoice_voided && (
+                                <span className="bg-rose-100 text-rose-700 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider flex-shrink-0">發票已作廢</span>
+                            )}
                         </div>
-                        <div className="text-[11px] md:text-xs font-black text-gray-400 uppercase tracking-widest">{item.date}</div>
+                        <div className="text-[11px] md:text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-2 flex-wrap mt-0.5">
+                            <span>{item.date}</span>
+                            {item.metadata?.bank && (
+                                <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md normal-case">
+                                    {item.metadata.bank}
+                                </span>
+                            )}
+                            {item.is_automated && !item.metadata?.bank && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600">
+                                    <Sparkles className="w-2.5 h-2.5" /> Auto
+                                </span>
+                            )}
+                        </div>
                     </div>
                 </div>
                 <div className="flex items-center gap-2">
-                    <div className="font-black text-gray-900 text-lg md:text-xl tracking-tight">-NT$ {item.amount.toLocaleString()}</div>
+                    <div className={cn(
+                        "font-black text-lg md:text-xl tracking-tight whitespace-nowrap",
+                        isRefund ? "text-emerald-600" : "text-gray-900"
+                    )}>
+                        {formatSignedTwd(item.amount, { expenseSign: true })}
+                    </div>
                     {!isBatchMode && onDelete && (
                         <button
                             onClick={(e) => { e.stopPropagation(); onDelete(item.id); }}
@@ -153,6 +194,29 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                     )}
                 </div>
             </div>
+
+            {lineItems.length > 0 && (
+                <div className="relative z-10 mb-3" onClick={(e) => e.stopPropagation()}>
+                    <button
+                        type="button"
+                        onClick={() => setShowItems(!showItems)}
+                        className="text-[10px] font-black text-indigo-600 hover:text-indigo-800 flex items-center gap-1 bg-indigo-50/70 px-2.5 py-1 rounded-lg transition-colors"
+                    >
+                        <ChevronDown className={cn("w-3 h-3 transition-transform", showItems && "rotate-180")} />
+                        發票品項明細 ({lineItems.length})
+                    </button>
+                    {showItems && (
+                        <ul className="mt-2 space-y-1 bg-gray-50/80 border border-gray-100 rounded-xl p-2.5 text-[11px] text-gray-600">
+                            {lineItems.map((li, idx) => (
+                                <li key={idx} className="flex justify-between gap-2">
+                                    <span className="truncate">{li.name}</span>
+                                    <span className="font-bold text-gray-800 whitespace-nowrap">{formatSignedTwd(li.subtotal)}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+            )}
 
             <div className="relative z-10 space-y-3" onClick={(e) => e.stopPropagation()}>
                 <div className="grid grid-cols-2 gap-2">
@@ -190,7 +254,7 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                         >
                             <option value="PY">PY</option>
                             <option value="Kigo">Kigo</option>
-                            <option value="Both">Both</option>
+                            {currentFields.paid_by === 'Both' && <option value="Both">Both (舊資料)</option>}
                         </select>
                     </div>
                     <div className="flex flex-col bg-gray-50/50 p-2 rounded-xl border border-gray-100/50">
@@ -302,15 +366,21 @@ export function AllExpensesModal({
     const loadAll = async () => {
         setIsLoading(true);
         try {
-            const currentGoalId = filterGoalId || undefined;
+            const isGeneralFilter = filterGoalId === 'general';
+            const currentGoalId = filterGoalId && !isGeneralFilter ? filterGoalId : undefined;
+            const resolvedProjectLabel = isGeneralFilter
+                ? 'general'
+                : (currentGoalId ? undefined : (activeTab === 'general' ? 'general' : undefined));
+
             const data = await getExpenses({
-                project_label: currentGoalId ? undefined : (activeTab === 'general' ? 'general' : undefined),
+                project_label: resolvedProjectLabel,
                 goal_id: currentGoalId,
-                is_reviewed: showUnconfirmedOnly ? false : undefined, // Fetch both if not filtering
+                is_reviewed: showUnconfirmedOnly ? false : undefined,
                 sortBy: sortBy,
                 sortOrder: 'descending',
-                startDate: startDate || undefined,
-                endDate: endDate || undefined
+                // Unreviewed inbox must ignore current month filter so prior-month statements stay visible
+                startDate: showUnconfirmedOnly ? undefined : (startDate || undefined),
+                endDate: showUnconfirmedOnly ? undefined : (endDate || undefined)
             });
             setAllExpenses(data);
         } catch (error) {

@@ -3,6 +3,7 @@
 import React, { memo } from 'react';
 import { TrendingUp } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { clampProgressPercent } from "@/lib/expense-helpers";
 
 interface StatCardProps {
     icon: React.ReactNode;
@@ -64,7 +65,7 @@ export const StatCard = memo(function StatCard({
                         <div className="absolute inset-0 bg-white/30 backdrop-blur-[1px]"></div>
                         <div
                             className={cn("h-full rounded-full transition-all duration-1000 ease-out shadow-sm", color === 'amber' ? "bg-amber-400" : "bg-indigo-500")}
-                            style={{ width: loading ? "0%" : `${progress}%` }}
+                            style={{ width: loading ? "0%" : `${clampProgressPercent(progress)}%` }}
                         ></div>
                     </div>
                 )}

@@ -43,3 +43,10 @@ next-env.d.ts
 
 # data
 *.csv
+
+# python ingest pipeline & local secrets
+ingest/.venv/
+ingest/config/accounts.yaml
+**/__pycache__/
+*.pyc
+.pytest_cache/
