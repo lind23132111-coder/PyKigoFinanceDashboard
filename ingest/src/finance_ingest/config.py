@@ -13,6 +13,7 @@ class OwnAccount:
     bank_code: str
     last4: str
     label: str = ""
+    prefix: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ def load_accounts_config(path: Path) -> AccountsConfig:
                 bank_code=str(a.get("bank_code", "")).strip(),
                 last4=str(a.get("last4", "")).strip(),
                 label=str(a.get("label", "")).strip(),
+                prefix=str(a.get("prefix", "")).strip(),
             )
             for a in (raw.get("own_accounts") or [])
         ]

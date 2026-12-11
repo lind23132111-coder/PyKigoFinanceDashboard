@@ -40,7 +40,7 @@ def parse_sc_transfer_tx_html(html: str, *, owner: Literal["Kigo", "PY"]) -> Sta
             iso_date = parse_roc_or_ad_date(m_date.group(1))
             amount = parse_decimal_amount(amt_raw)
             period = iso_date[:7]
-            bank_code = kv.get("台幣轉入銀行") or ""
+            bank_code = kv.get("台幣轉入銀行") or kv.get("轉入銀行") or ""
             in_acc = kv.get("台幣轉入帳號") or ""
             cp_acc = f"{bank_code}:{in_acc}" if bank_code and in_acc else (in_acc or None)
             cp_name = kv.get("轉入戶名") or None

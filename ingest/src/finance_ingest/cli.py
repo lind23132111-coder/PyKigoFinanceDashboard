@@ -59,7 +59,7 @@ FALLBACK_ACCOUNTS_PATH = INGEST_ROOT / "config" / "accounts.example.yaml"
 DEFAULT_RULES_PATH = INGEST_ROOT / "config" / "rules.yaml"
 
 GMAIL_CANDIDATE_QUERY_TEMPLATE = (
-    "(電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 發票彙整) "
+    "(電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整) "
     "after:{since_slash}"
 )
 
@@ -143,7 +143,7 @@ def cmd_audit_gmail(args: argparse.Namespace) -> int:
         email = client.probe_profile()
         print(f"\n=== Audit {cfg.owner} ({email}) — last {args.days} days ===")
         mids = client.list_message_ids(
-            f"(電子帳單 OR 對帳單 OR 月結單 OR 消費通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 發票彙整) newer_than:{args.days}d",
+            f"(電子帳單 OR 對帳單 OR 月結單 OR 消費通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整) newer_than:{args.days}d",
             max_results=120,
         )
         by_route: dict[str, int] = defaultdict(int)

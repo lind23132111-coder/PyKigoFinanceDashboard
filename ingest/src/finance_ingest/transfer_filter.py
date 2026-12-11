@@ -33,27 +33,41 @@ def is_non_expense_transaction(tx: ParsedTransaction, accounts: AccountsConfig) 
     if SECURITIES_RE.search(tx.store_name):
         return True, "securities_settlement"
 
-    # Collect all couple own-account last4s and masked names
+    # Collect all couple own-account patterns and masked names
     all_masked_names: set[str] = set()
-    own_last4_pairs: list[tuple[str, str]] = []
+    own_acct_patterns: list[tuple[str, str, str]] = []
     for owner_cfg in accounts.owners.values():
         for name in owner_cfg.masked_names:
             if name.strip():
                 all_masked_names.add(name.strip())
         for acc in owner_cfg.own_accounts:
             if acc.last4 and acc.last4 != "0000":
-                own_last4_pairs.append((acc.bank_code, acc.last4))
+                own_acct_patterns.append((acc.bank_code, acc.prefix, acc.last4))
 
     cp_name = (tx.counterparty_name or "").strip()
     if cp_name and cp_name in all_masked_names:
         return True, "own_holder_name_transfer"
 
-    cp_digits = _extract_digits(tx.counterparty_account)
+    raw_cp = tx.counterparty_account or ""
+    # Split optional "<bank_code>:<account>" prefix cleanly
+    cp_bank: str | None = None
+    cp_acct_raw = raw_cp
+    if ":" in raw_cp:
+        maybe_bank, rest = raw_cp.split(":", 1)
+        if maybe_bank.strip().isdigit():
+            cp_bank = maybe_bank.strip()
+            cp_acct_raw = rest
+
+    cp_digits = _extract_digits(cp_acct_raw)
     if cp_digits:
-        for bank_code, last4 in own_last4_pairs:
-            if cp_digits.endswith(last4):
-                if not bank_code or cp_digits.startswith(bank_code) or f"{bank_code}:" in (tx.counterparty_account or ""):
-                    return True, f"own_account_transfer:{bank_code}-{last4}"
+        for bank_code, prefix, suffix in own_acct_patterns:
+            bank_ok = (not bank_code) or (cp_bank == bank_code) or (cp_bank is None and cp_digits.startswith(bank_code))
+            if not bank_ok:
+                continue
+            if len(suffix) >= 4 and cp_digits.endswith(suffix):
+                return True, f"own_account_transfer:{bank_code}-{suffix}"
+            if prefix and len(suffix) >= 2 and cp_digits.startswith(prefix) and cp_digits.endswith(suffix):
+                return True, f"own_account_transfer:{bank_code}-{prefix}...{suffix}"
 
     return False, None
 

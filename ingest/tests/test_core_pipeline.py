@@ -55,6 +55,7 @@ def _sample_accounts() -> AccountsConfig:
                 keychain_keys={"id_upper": "py_id_upper"},
                 own_accounts=[
                     OwnAccount(bank_code="822", last4="4444", label="中信房貸戶"),
+                    OwnAccount(bank_code="822", prefix="99000", last4="12", label="中信遮罩測試"),
                 ],
                 masked_names=["林○華", "林*華"],
             ),
@@ -146,6 +147,7 @@ class TestRouter:
         assert route_gmail_message("webmaster@bhurecv.taishinbank.com.tw", "台新信用卡電子帳單 2026年11月", ["tsb.pdf"]) == "taishin_cc_stmt"
         assert route_gmail_message("scbebill@tw-standardchartered.com.tw", "渣打銀行115年11月綜合月結單", ["11511.PDF"]) == "sc_bank_stmt"
         assert route_gmail_message("SCBTW.TW@sc.com", "渣打銀行網路銀行【台幣存款轉帳】交易結果通知", []) == "sc_transfer_tx"
+        assert route_gmail_message("SCBTW.TW@sc.com", "渣打銀行台幣轉帳預約通知", []) == "sc_transfer_tx"
         assert route_gmail_message("einvoice@einvoice.nat.gov.tw", "財政部電子發票整合服務平台[手機條碼]-消費發票彙整通知", ["inv.csv"]) == "mof_einvoice"
         assert route_gmail_message("rs@cf.taipeifubon.com.tw", "台北富邦銀行2026年12月信用卡帳單", []) == "notified_reminder"
         assert route_gmail_message("cht_ebpp@cht.com.tw", "中華電信115年11月電信費用通知單", ["cht.pdf"]) == "excluded_list"
@@ -173,6 +175,15 @@ class TestTransferFilter:
                 bank="永豐銀行", account_or_card_last4="1111", einvoice_id=None,
                 items=[], fx_original=None, raw_category_hint=None,
                 counterparty_account="822000000004444", counterparty_name=None,
+                raw_flags={},
+            ),
+            # Prefix+2-digit suffix masked SC scheduled transfer without holder name
+            ParsedTransaction(
+                date="2026-12-03", posting_date=None, store_name="預約轉帳房貸",
+                amount=Decimal("50000"), currency="TWD", source_type="bank_tx",
+                bank="渣打銀行", account_or_card_last4="3333", einvoice_id=None,
+                items=[], fx_original=None, raw_category_hint=None,
+                counterparty_account="822:99000*****12", counterparty_name=None,
                 raw_flags={},
             ),
             ParsedTransaction(
@@ -203,8 +214,9 @@ class TestTransferFilter:
         kept, skipped = filter_non_expenses(txs, accounts)
         assert len(kept) == 1
         assert kept[0].store_name == "快樂托嬰中心學費"
-        assert len(skipped) == 4
+        assert len(skipped) == 5
         assert any(reason.startswith("own_account_transfer:822-4444") for _, reason in skipped)
+        assert any(reason == "own_account_transfer:822-99000...12" for _, reason in skipped)
 
 
 class TestBidirectionalReconciler:

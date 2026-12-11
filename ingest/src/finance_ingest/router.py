@@ -80,7 +80,7 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
             return "sc_cc_stmt"
         if "綜合月結單" in subj:
             return "sc_bank_stmt"
-    if "scbtw.tw@sc.com" in s_from and "台幣存款轉帳" in subj:
+    if "scbtw.tw@sc.com" in s_from and ("台幣存款轉帳" in subj or "台幣轉帳預約通知" in subj):
         return "sc_transfer_tx"
 
     # 7. Phase 2 banks (routed cleanly so audit/runner recognizes them)

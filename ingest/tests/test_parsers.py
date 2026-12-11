@@ -117,6 +117,23 @@ def test_sc_transfer_tx_html():
     assert tx.counterparty_name == "王○明"
     assert tx.counterparty_account == "812:00000●●●●●2222"
 
+    scheduled_html = """
+    <html><body>
+    <table>
+      <tr><td>交易時間：</td><td>週期性預約交易 2026/12/02 08:44:39</td></tr>
+      <tr><td>台幣轉出帳號：</td><td>00000*****4444</td></tr>
+      <tr><td>轉入銀行：</td><td>807</td></tr>
+      <tr><td>台幣轉入帳號：</td><td>99000*****12</td></tr>
+      <tr><td>轉帳金額：</td><td>50,000</td></tr>
+      <tr><td>附言欄：</td><td>轉永豐房子</td></tr>
+    </table>
+    </body></html>
+    """
+    res_sched = parse_sc_transfer_tx_html(scheduled_html, owner="PY")
+    assert len(res_sched.transactions) == 1
+    assert res_sched.transactions[0].counterparty_account == "807:99000*****12"
+    assert res_sched.transactions[0].store_name == "轉永豐房子"
+
 
 def test_cc_stmt_parsers_handle_refunds_and_checksum():
     sinopac_text = """
