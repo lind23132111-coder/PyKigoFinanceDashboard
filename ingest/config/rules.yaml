@@ -1,0 +1,49 @@
+schema_version: 1
+
+store_aliases:
+  "統一超商": "7-eleven"
+  "統一超商股份": "7-eleven"
+  "7-11": "7-eleven"
+  "全家便利商店": "全家"
+  "全聯實業": "全聯"
+  "全聯福利中心": "全聯"
+  "好市多": "costco"
+  "星巴克": "starbucks"
+  "優食台灣": "uber eats"
+  "ubereats": "uber eats"
+  "富胖達": "foodpanda"
+
+multi_category_merchants:
+  - "蝦皮"
+  - "momo"
+  - "pchome"
+  - "全聯"
+  - "costco"
+  - "好市多"
+  - "7-eleven"
+  - "統一超商"
+  - "全家"
+  - "line pay"
+  - "街口"
+  - "ecpay"
+  - "綠界"
+
+classification_rules:
+  - { pattern: "幫寶適|卡多摩|丁丁藥局|酷咕鴨|麗嬰房|尿布|奶粉|奶瓶|托嬰|兒科", match_items: true, category: "育兒用品", paid_for: "Both" }
+  - { pattern: "中華電信|台灣自來水|台灣電力|台電|欣中|天然氣|遠傳|台灣大哥大", match_items: false, category: "水電瓦斯", paid_for: "Both" }
+  - { pattern: "高鐵|台鐵|長榮航空|中華航空|星宇航空|uber(?!\\s*eats)|yoxi|55688|中油|台塑石油|全國加油|etag|停車", match_items: false, category: "交通機票", paid_for: "Both" }
+  - { pattern: "宜家|ikea|特力屋|無印良品|muji|hola|宜得利|nitori", match_items: false, category: "軟裝家具", paid_for: "Both" }
+  - { pattern: "星巴克|starbucks|麥當勞|肯德基|摩斯|壽司郎|藏壽司|uber eats|foodpanda|鼎泰豐|瓦城|海底撈", match_items: false, category: "餐飲外食", paid_for: "Both" }
+  - { pattern: "全聯|家樂福|costco|好市多|大潤發|屈臣氏|康是美|寶雅", match_items: false, category: "日常採買", paid_for: "Both" }
+  - { pattern: "anthropic|google cloud|openai|cursor|github|spotify|chatgpt|claude", match_items: false, category: null, paid_for: "Kigo" }
+
+recurring_rules:
+  - id: "ctbc_mortgage"
+    enabled: false
+    owner: "PY"
+    paid_for: "Both"
+    day_of_month: 15
+    store_name: "中國信託房貸月付"
+    amount: 0
+    category: null
+    start_month: "2026-12"

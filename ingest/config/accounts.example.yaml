@@ -1,0 +1,33 @@
+schema_version: 1
+
+owners:
+  Kigo:
+    gws_config_dir: "~/.config/gws-kigo"
+    local_inbox_dir: "~/Library/Mobile Documents/com~apple~CloudDocs/Finance-Inbox/Kigo"
+    keychain_keys:
+      id_upper: "kigo_id_upper"
+      taishin_cc: "kigo_taishin_cc"
+      dbs_cc: "kigo_dbs_cc"
+      hsbc_stmt: "kigo_hsbc_stmt"
+    own_accounts:
+      - { bank_code: "807", last4: "0000", label: "永豐DAWHO" }
+      - { bank_code: "812", last4: "0000", label: "台新" }
+      - { bank_code: "052", last4: "0000", label: "渣打" }
+      - { bank_code: "081", last4: "0000", label: "滙豐" }
+      - { bank_code: "013", last4: "0000", label: "國泰世華" }
+    masked_names: ["王○明", "王*明"]
+
+  PY:
+    gws_config_dir: "~/.config/gws-py"
+    local_inbox_dir: "~/Library/Mobile Documents/com~apple~CloudDocs/Finance-Inbox/PY"
+    keychain_keys:
+      id_upper: "py_id_upper"
+      taishin_cc: "py_taishin_cc"
+      hsbc_stmt: "py_hsbc_stmt"
+    own_accounts:
+      - { bank_code: "807", last4: "0000", label: "永豐DAWHO" }
+      - { bank_code: "052", last4: "0000", label: "渣打" }
+      - { bank_code: "005", last4: "0000", label: "土地銀行" }
+      - { bank_code: "081", last4: "0000", label: "滙豐" }
+      - { bank_code: "822", last4: "0000", label: "中國信託房貸戶" }
+    masked_names: ["林○華", "林*華"]

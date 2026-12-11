@@ -49,4 +49,5 @@ ingest/.venv/
 ingest/config/accounts.yaml
 **/__pycache__/
 *.pyc
+*.egg-info/
 .pytest_cache/

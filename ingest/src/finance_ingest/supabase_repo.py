@@ -1,0 +1,190 @@
+"""Supabase PostgREST repository supporting dev/public schema switching and atomic RPC ingestion."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+import httpx
+
+from finance_ingest.reconciler import ExistingExpense
+
+
+class SupabaseRepo:
+    def __init__(self, url: str, service_role_key: str, schema: str = "dev"):
+        self.base_url = url.rstrip("/") + "/rest/v1"
+        self.schema = schema
+        self._headers = {
+            "apikey": service_role_key,
+            "Authorization": f"Bearer {service_role_key}",
+            "Accept-Profile": schema,
+            "Content-Profile": schema,
+            "Content-Type": "application/json",
+        }
+        self._client = httpx.Client(headers=self._headers, timeout=30.0)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _get_all(self, path: str, params: dict[str, str]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        page_size = 1000
+        while True:
+            headers = {"Range": f"{offset}-{offset + page_size - 1}"}
+            r = self._client.get(f"{self.base_url}/{path}", params=params, headers=headers)
+            r.raise_for_status()
+            chunk = r.json()
+            if not chunk:
+                break
+            rows.extend(chunk)
+            if len(chunk) < page_size:
+                break
+            offset += page_size
+        return rows
+
+    def get_processed_source_keys(self, owner: str) -> dict[tuple[str, str, int], str]:
+        """Return {(channel, external_id, attachment_index): status} for owner."""
+        rows = self._get_all(
+            "ingestion_sources",
+            {
+                "select": "channel,external_id,attachment_index,status",
+                "owner": f"eq.{owner}",
+            },
+        )
+        return {
+            (str(r["channel"]), str(r["external_id"]), int(r.get("attachment_index") or 0)): str(r["status"])
+            for r in rows
+        }
+
+    def get_dynamic_since_date(self, channel: str, owner: str, default_lookback_days: int = 14) -> str:
+        """Compute min(now - default_lookback, last_ok - 7d) capped at 90 days."""
+        now = datetime.now(timezone.utc)
+        default_since = now - timedelta(days=default_lookback_days)
+        cap_since = now - timedelta(days=90)
+
+        r = self._client.get(
+            f"{self.base_url}/ingestion_sources",
+            params={
+                "select": "source_date",
+                "channel": f"eq.{channel}",
+                "owner": f"eq.{owner}",
+                "status": "eq.processed",
+                "order": "source_date.desc.nullslast",
+                "limit": "1",
+            },
+        )
+        r.raise_for_status()
+        rows = r.json()
+        if rows and rows[0].get("source_date"):
+            last_ok = datetime.fromisoformat(str(rows[0]["source_date"]).replace("Z", "+00:00"))
+            candidate = min(default_since, last_ok - timedelta(days=7))
+            chosen = max(candidate, cap_since)
+            return chosen.strftime("%Y-%m-%d")
+        return default_since.strftime("%Y-%m-%d")
+
+    def get_existing_expenses(self, since_date: str) -> list[ExistingExpense]:
+        rows = self._get_all(
+            "expenses",
+            {
+                "select": "id,date,store_name,amount,paid_by,is_reviewed,einvoice_id,reconciliation_status,metadata",
+                "is_dismissed": "eq.false",
+                "date": f"gte.{since_date}",
+            },
+        )
+        return [
+            ExistingExpense(
+                id=str(r["id"]),
+                date=str(r["date"]),
+                store_name=str(r["store_name"]),
+                amount=Decimal(str(r["amount"])),
+                paid_by=str(r["paid_by"]),
+                is_reviewed=bool(r.get("is_reviewed")),
+                einvoice_id=r.get("einvoice_id"),
+                reconciliation_status=str(r.get("reconciliation_status") or "none"),
+                metadata=r.get("metadata") or {},
+            )
+            for r in rows
+        ]
+
+    def get_categories(self) -> list[dict[str, Any]]:
+        return self._get_all("expense_categories", {"select": "id,name"})
+
+    def get_goals(self) -> list[dict[str, Any]]:
+        return self._get_all("goals", {"select": "id,name"})
+
+    def get_recent_reviewed_expenses(self, days: int = 180) -> list[dict[str, Any]]:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        return self._get_all(
+            "expenses",
+            {
+                "select": "store_name,category_id,paid_for,goal_id",
+                "is_reviewed": "eq.true",
+                "is_dismissed": "eq.false",
+                "date": f"gte.{since}",
+                "order": "date.desc",
+            },
+        )
+
+    def ingest_source_batch(
+        self,
+        source_payload: dict[str, Any],
+        inserts: list[dict[str, Any]],
+        reconciles: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Execute atomic ingest_source_batch() RPC inside a single PostgreSQL transaction."""
+        r = self._client.post(
+            f"{self.base_url}/rpc/ingest_source_batch",
+            json={
+                "p_source": source_payload,
+                "p_inserts": inserts,
+                "p_reconciles": reconciles,
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def get_source_by_id(self, source_id: str) -> dict[str, Any] | None:
+        r = self._client.get(
+            f"{self.base_url}/ingestion_sources",
+            params={"select": "*", "id": f"eq.{source_id}", "limit": "1"},
+        )
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0] if rows else None
+
+    def get_recent_sources(self, limit: int = 50) -> list[dict[str, Any]]:
+        r = self._client.get(
+            f"{self.base_url}/ingestion_sources",
+            params={
+                "select": "id,channel,owner,parser_id,status,parsed_count,inserted_count,reconciled_count,checksum_ok,error_message,processed_at,subject_or_filename",
+                "order": "processed_at.desc",
+                "limit": str(limit),
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def replay_source_rollback_unreviewed(self, source_id: str) -> int:
+        """Delete ONLY unreviewed expenses linked to source_id and mark source failed for rerun."""
+        links = self._get_all(
+            "expense_source_links",
+            {"select": "expense_id", "source_id": f"eq.{source_id}"},
+        )
+        exp_ids = list({str(l["expense_id"]) for l in links})
+        deleted = 0
+        for eid in exp_ids:
+            r = self._client.delete(
+                f"{self.base_url}/expenses",
+                params={"id": f"eq.{eid}", "is_reviewed": "eq.false"},
+                headers={"Prefer": "return=representation"},
+            )
+            r.raise_for_status()
+            deleted += len(r.json() or [])
+
+        self._client.patch(
+            f"{self.base_url}/ingestion_sources",
+            params={"id": f"eq.{source_id}"},
+            json={"status": "failed", "error_message": "Marked for replay"},
+        ).raise_for_status()
+        return deleted
