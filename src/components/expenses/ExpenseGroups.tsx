@@ -15,7 +15,7 @@ import {
     Sparkles
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { formatSignedTwd } from "@/lib/expense-helpers";
+import { formatSignedTwd, getClassificationMethodHint } from "@/lib/expense-helpers";
 import { Expense } from "@/types/expenses";
 import {
     getExpenses,
@@ -85,7 +85,14 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
 
     const handleFieldChange = (field: string, value: any) => {
         if (onStageUpdate) {
-            onStageUpdate({ [field]: value });
+            if (field === 'goal_id') {
+                onStageUpdate({
+                    goal_id: value,
+                    project_label: value ? 'goal' : 'general',
+                });
+            } else {
+                onStageUpdate({ [field]: value });
+            }
         }
         // Auto-select if in batch mode and not already selected
         if (isBatchMode && !isSelected && onToggleSelection) {
@@ -94,10 +101,34 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     };
 
     const handleConfirmSingle = async () => {
-        const { updateExpense } = await import("@/app/actions/expenses");
-        await updateExpense(item.id, { ...currentFields, is_reviewed: true });
-        onUpdate();
+        try {
+            await updateExpense(item.id, {
+                ...currentFields,
+                project_label: currentFields.goal_id ? 'goal' : 'general',
+                is_reviewed: true,
+            });
+            onUpdate();
+        } catch (error: any) {
+            console.error("Failed to confirm expense:", error);
+            alert(`確認失敗：${error?.message || "未知錯誤"}`);
+        }
     };
+
+    const classificationHint = getClassificationMethodHint(
+        item.metadata?.classification?.method
+    );
+
+    const installmentLabel = item.metadata?.installment
+        ? (String(item.metadata.installment).includes('期')
+            ? String(item.metadata.installment)
+            : `第 ${item.metadata.installment} 期`)
+        : null;
+
+    const fxOriginal = item.metadata?.fx_original;
+    const fxLabel =
+        fxOriginal && fxOriginal.currency && Number.isFinite(Number(fxOriginal.amount))
+            ? `${fxOriginal.currency} ${Number(fxOriginal.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+            : null;
 
     return (
         <div
@@ -162,14 +193,37 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                                 <span className="bg-rose-100 text-rose-700 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider flex-shrink-0">發票已作廢</span>
                             )}
                         </div>
-                        <div className="text-[11px] md:text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-2 flex-wrap mt-0.5">
+                        <div className="text-[11px] md:text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-1.5 flex-wrap mt-0.5">
                             <span>{item.date}</span>
                             {item.metadata?.bank && (
                                 <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md normal-case">
                                     {item.metadata.bank}
                                 </span>
                             )}
-                            {item.is_automated && !item.metadata?.bank && (
+                            {item.metadata?.account_or_card_last4 && (
+                                <span className="text-[10px] font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded-md normal-case">
+                                    末4碼 {item.metadata.account_or_card_last4}
+                                </span>
+                            )}
+                            {fxLabel && (
+                                <span className="text-[10px] font-bold text-cyan-700 bg-cyan-50 border border-cyan-100 px-1.5 py-0.5 rounded-md normal-case">
+                                    {fxLabel}
+                                </span>
+                            )}
+                            {installmentLabel && (
+                                <span className="text-[10px] font-bold text-violet-700 bg-violet-50 border border-violet-100 px-1.5 py-0.5 rounded-md normal-case">
+                                    {installmentLabel}
+                                </span>
+                            )}
+                            {classificationHint && (
+                                <span
+                                    title={item.metadata?.classification?.paid_for_reason || undefined}
+                                    className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-100 px-1.5 py-0.5 rounded-md normal-case"
+                                >
+                                    {classificationHint}
+                                </span>
+                            )}
+                            {item.is_automated && !item.metadata?.bank && !classificationHint && (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600">
                                     <Sparkles className="w-2.5 h-2.5" /> Auto
                                 </span>
@@ -417,11 +471,11 @@ export function AllExpensesModal({
             await confirmExpensesBulk(itemsToConfirm);
             setSelectedIds(new Set());
             setStagedUpdates({});
-            setIsBatchMode(false);
             await loadAll();
             onUpdate();
-        } catch (error) {
+        } catch (error: any) {
             console.error(error);
+            alert(`批次確認失敗：${error?.message || "未知錯誤"}`);
         } finally {
             setIsLoading(false);
         }
@@ -437,17 +491,24 @@ export function AllExpensesModal({
             setSelectedIds(new Set());
             await loadAll();
             onUpdate();
-        } catch (error) {
+        } catch (error: any) {
             console.error(error);
+            alert(`批次刪除失敗：${error?.message || "未知錯誤"}`);
         } finally {
             setIsLoading(false);
         }
     };
 
-    const filtered = allExpenses.filter(e =>
-        e.store_name.toLowerCase().includes(search.toLowerCase()) ||
-        (e.category_id && categories?.find((c: any) => c.id === e.category_id)?.name.toLowerCase().includes(search.toLowerCase()))
-    );
+    const q = search.trim().toLowerCase();
+    const filtered = !q
+        ? allExpenses
+        : allExpenses.filter(e => {
+            if (e.store_name.toLowerCase().includes(q)) return true;
+            if (e.category_id && categories?.find((c: any) => c.id === e.category_id)?.name.toLowerCase().includes(q)) return true;
+            if (e.metadata?.bank && String(e.metadata.bank).toLowerCase().includes(q)) return true;
+            if (Array.isArray(e.metadata?.items) && e.metadata.items.some(li => String(li?.name || '').toLowerCase().includes(q))) return true;
+            return false;
+        });
 
     return (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xl z-[100] flex items-center justify-center p-0 md:p-8 animate-in fade-in duration-300">
@@ -477,6 +538,23 @@ export function AllExpensesModal({
                                     )}
                                 >
                                     僅顯示待確認
+                                </button>
+                                <button
+                                    onClick={() => {
+                                        if (isBatchMode) {
+                                            setIsBatchMode(false);
+                                            setSelectedIds(new Set());
+                                            setStagedUpdates({});
+                                        } else {
+                                            setIsBatchMode(true);
+                                        }
+                                    }}
+                                    className={cn(
+                                        "px-2 md:px-3 py-1 rounded-lg text-[8px] md:text-[9px] font-black transition-all border",
+                                        isBatchMode ? "bg-indigo-600 border-indigo-600 text-white" : "bg-white border-gray-200 text-gray-400 hover:text-gray-900"
+                                    )}
+                                >
+                                    批次選取
                                 </button>
                             </div>
                         </div>
@@ -538,7 +616,7 @@ export function AllExpensesModal({
                                 type="text"
                                 value={search}
                                 onChange={(e) => setSearch(e.target.value)}
-                                placeholder="搜索商家或類別..."
+                                placeholder="搜索商家、銀行、品項或類別..."
                                 className="pl-11 pr-6 py-3 bg-gray-50 border-2 border-transparent focus:border-indigo-100 focus:bg-white rounded-2xl text-[11px] font-black text-gray-900 w-48 transition-all outline-none"
                             />
                         </div>
@@ -572,9 +650,14 @@ export function AllExpensesModal({
                                     stagedFields={stagedUpdates[item.id]}
                                     onDelete={async (id) => {
                                         if (confirm("確定要刪除此筆記錄嗎？")) {
-                                            await deleteExpense(id);
-                                            loadAll();
-                                            onUpdate();
+                                            try {
+                                                await deleteExpense(id);
+                                                await loadAll();
+                                                onUpdate();
+                                            } catch (error: any) {
+                                                console.error(error);
+                                                alert(`刪除失敗：${error?.message || "未知錯誤"}`);
+                                            }
                                         }
                                     }}
                                 />

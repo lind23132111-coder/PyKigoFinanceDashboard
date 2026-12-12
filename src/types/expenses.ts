@@ -5,6 +5,23 @@ export type ReconciliationStatus =
     | 'statement_only'
     | 'invoice_only';
 
+export type IngestionAnomalyStatus =
+    | 'needs_password'
+    | 'checksum_mismatch'
+    | 'failed'
+    | 'notified_reminder';
+
+export interface IngestionAnomaly {
+    id: string;
+    owner: 'Kigo' | 'PY';
+    parser_id: string;
+    channel: 'gmail' | 'local_folder' | 'recurring';
+    status: IngestionAnomalyStatus;
+    label: string;
+    action_hint: string;
+    occurred_at: string;
+}
+
 export interface ExpenseLineItem {
     name: string;
     subtotal: number;
@@ -33,6 +50,9 @@ export interface ExpenseMetadata {
         method?: string;
         confidence?: number;
         paid_for_reason?: string;
+        model?: string;
+        pattern?: string;
+        rule_id?: string;
     };
     duplicate_of_id?: string | null;
     [key: string]: unknown;

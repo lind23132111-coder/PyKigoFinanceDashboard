@@ -1,11 +1,14 @@
 "use server";
 
 import { supabase } from "@/lib/supabase";
-import { Expense, ExpenseCategory, Settlement } from "@/types/expenses";
+import { getSupabaseAdmin } from "@/lib/supabase-admin";
+import { Expense, ExpenseCategory, IngestionAnomaly, Settlement } from "@/types/expenses";
 import { toHalfWidth } from "@/lib/utils";
 import {
     parseAndValidateExpenseAmount,
-    computePercentChange
+    computePercentChange,
+    sanitizeIngestionAnomalies,
+    sanitizeExpenseUpdatePayload,
 } from "@/lib/expense-helpers";
 
 function isMissingV3ColumnError(error: any): boolean {
@@ -225,17 +228,7 @@ export async function createExpense(expense: Partial<Expense>) {
 }
 
 export async function updateExpense(id: string, updates: Partial<Expense>) {
-    const validatedAmount = updates.amount !== undefined
-        ? parseAndValidateExpenseAmount(updates.amount)
-        : undefined;
-
-    // Sanitize UUIDs: convert empty strings to null
-    const sanitizedUpdates = {
-        ...updates,
-        ...(validatedAmount !== undefined ? { amount: validatedAmount } : {}),
-        goal_id: updates.goal_id === '' ? null : updates.goal_id,
-        category_id: updates.category_id === '' ? null : updates.category_id
-    };
+    const sanitizedUpdates = sanitizeExpenseUpdatePayload(updates);
 
     const { data, error } = await supabase.from('expenses').update(sanitizedUpdates).eq('id', id).select().single();
     if (error) throw error;
@@ -314,9 +307,10 @@ export async function cleanUnreviewedExpenses() {
 }
 
 export async function confirmExpenses(ids: string[], commonUpdates: Partial<Expense>) {
+    const sanitizedCommon = sanitizeExpenseUpdatePayload({ ...commonUpdates, is_reviewed: true });
     const { data, error } = await supabase
         .from('expenses')
-        .update({ ...commonUpdates, is_reviewed: true })
+        .update(sanitizedCommon)
         .in('id', ids)
         .select();
     if (error) throw error;
@@ -331,13 +325,18 @@ export async function batchConfirmExpenses(ids: string[]) {
 export async function confirmExpensesBulk(items: { id: string, updates: Partial<Expense> }[]) {
     if (process.env.NEXT_PUBLIC_DEMO_MODE === 'true') return [];
 
+    // Sanitize all updates upfront so invalid amounts or empty UUID strings fail cleanly
+    const sanitizedItems = items.map((item) => ({
+        id: item.id,
+        updates: sanitizeExpenseUpdatePayload({ ...item.updates, is_reviewed: true }),
+    }));
+
     // Supabase doesn't have a built-in multiple individual-updates-in-one-query without upserting full rows
-    // Since these are already in DB, we'll use a transaction via RPC or just concurrent updates for now
-    // For smaller batches, concurrent updates are fine
-    const results = await Promise.all(items.map(async (item) => {
+    // Since these are already in DB, we'll use concurrent updates for smaller batches
+    const results = await Promise.all(sanitizedItems.map(async (item) => {
         const { data, error } = await supabase
             .from('expenses')
-            .update({ ...item.updates, is_reviewed: true })
+            .update(item.updates)
             .eq('id', item.id)
             .select()
             .single();
@@ -345,6 +344,45 @@ export async function confirmExpensesBulk(items: { id: string, updates: Partial<
         return data;
     }));
     return results;
+}
+
+export async function getIngestionAnomalies(): Promise<IngestionAnomaly[]> {
+    const admin = getSupabaseAdmin();
+    if (!admin) return [];
+
+    try {
+        const now = Date.now();
+        const thirtyDaysAgoIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+        const fortyFiveDaysAgoIso = new Date(now - 45 * 24 * 60 * 60 * 1000).toISOString();
+
+        const [anomaliesRes, localDocsRes] = await Promise.all([
+            admin
+                .from('ingestion_sources')
+                .select('id, owner, parser_id, channel, status, source_date, processed_at')
+                .in('status', ['needs_password', 'checksum_mismatch', 'failed', 'notified_reminder'])
+                .gte('processed_at', thirtyDaysAgoIso)
+                .order('processed_at', { ascending: false })
+                .limit(20),
+            admin
+                .from('ingestion_sources')
+                .select('owner, processed_at')
+                .eq('channel', 'local_folder')
+                .eq('parser_id', 'fubon_cc_local')
+                .eq('status', 'processed')
+                .gte('processed_at', fortyFiveDaysAgoIso),
+        ]);
+
+        if (anomaliesRes.error) {
+            console.warn('getIngestionAnomalies skipped due to query error:', anomaliesRes.error.message);
+            return [];
+        }
+
+        const localDocs = localDocsRes.error ? [] : localDocsRes.data;
+        return sanitizeIngestionAnomalies(anomaliesRes.data, localDocs);
+    } catch (err) {
+        console.warn('getIngestionAnomalies failed gracefully:', err);
+        return [];
+    }
 }
 
 /**

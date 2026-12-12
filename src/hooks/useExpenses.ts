@@ -13,14 +13,16 @@ import {
     processAIImport,
     deleteSettlement,
     createSettlement,
-    updateSettlement
+    updateSettlement,
+    getIngestionAnomalies,
 } from "@/app/actions/expenses";
 import { getGoals } from "@/app/actions/goals";
-import { Expense, ExpenseCategory, Settlement } from "@/types/expenses";
+import { Expense, ExpenseCategory, IngestionAnomaly, Settlement } from "@/types/expenses";
 
 export function useExpenses() {
     const [expenses, setExpenses] = useState<Expense[]>([]);
     const [unreviewed, setUnreviewed] = useState<Expense[]>([]);
+    const [anomalies, setAnomalies] = useState<IngestionAnomaly[]>([]);
     const [recentExpenses, setRecentExpenses] = useState<Expense[]>([]);
     const [categories, setCategories] = useState<ExpenseCategory[]>([]);
     const [goals, setGoals] = useState<any[]>([]);
@@ -33,6 +35,8 @@ export function useExpenses() {
     // Cache for project switching
     const cache = useRef<Record<string, {
         expenses: Expense[],
+        unreviewed: Expense[],
+        anomalies: IngestionAnomaly[],
         settlement: any,
         settlementHistory: Settlement[],
         stats: any,
@@ -146,12 +150,12 @@ export function useExpenses() {
         // If we have cached content and it's fresh (within 5 minutes), use it immediately
         if (!forceRefresh && cachedContent && (Date.now() - cachedContent.timestamp < 300000)) {
             setExpenses(cachedContent.expenses);
+            setUnreviewed(cachedContent.unreviewed);
+            setAnomalies(cachedContent.anomalies);
             setSettlement(cachedContent.settlement);
             setSettlementHistory(cachedContent.settlementHistory);
             setStats(cachedContent.stats);
             setIsLoading(false);
-            // Optionally still refresh in background (SWR pattern)
-            // if we want to be data-correct without slowing down the user.
             return;
         }
 
@@ -166,7 +170,8 @@ export function useExpenses() {
                 mergedRecentData,
                 unreviewedData,
                 settlementData,
-                statsData
+                statsData,
+                anomaliesData
             ] = await Promise.all([
                 getExpenses({
                     project_label: activeTab === 'all' ? undefined : (isProjectTab ? undefined : activeTab),
@@ -191,11 +196,13 @@ export function useExpenses() {
                     filterMode,
                     isProjectTab ? activeTab : undefined,
                     paidForFilter
-                ))
+                )),
+                getIngestionAnomalies()
             ]);
 
             setExpenses(mergedRecentData);
             setUnreviewed(unreviewedData);
+            setAnomalies(anomaliesData);
             setSettlement(settlementData.current);
             setSettlementHistory(settlementData.history);
             setStats(statsData);
@@ -203,6 +210,8 @@ export function useExpenses() {
             // Update cache
             cache.current[cacheKey] = {
                 expenses: mergedRecentData,
+                unreviewed: unreviewedData,
+                anomalies: anomaliesData,
                 settlement: settlementData.current,
                 settlementHistory: settlementData.history,
                 stats: statsData,
@@ -396,6 +405,7 @@ export function useExpenses() {
     return {
         expenses,
         unreviewed,
+        anomalies,
         recentExpenses,
         categories,
         goals,

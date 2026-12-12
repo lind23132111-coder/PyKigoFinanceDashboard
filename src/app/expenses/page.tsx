@@ -35,11 +35,13 @@ import {
 } from "@/components/expenses/ExpenseGroups";
 import { StatCard } from "@/components/expenses/StatCard";
 import { ExpenseCategoryChart } from "@/components/expenses/ExpenseCategoryChart";
+import { PipelineAnomalyBanner } from "@/components/expenses/PipelineAnomalyBanner";
 
 export default function ExpensesPage() {
     const {
         expenses,
         unreviewed,
+        anomalies,
         recentExpenses,
         categories,
         goals,
@@ -190,6 +192,8 @@ export default function ExpensesPage() {
                     </button>
                 </div>
             </div>
+
+            <PipelineAnomalyBanner anomalies={anomalies} />
 
             {/* Main Content Grid */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
@@ -465,7 +469,7 @@ export default function ExpensesPage() {
                 startDate={startDate}
                 endDate={endDate}
 
-                onUpdate={loadData}
+                onUpdate={() => loadData(true)}
                 handleCreateExpense={handleCreateExpense}
                 handleCreateExpenses={handleCreateExpenses}
                 handleProcessAIImport={handleProcessAIImport}
