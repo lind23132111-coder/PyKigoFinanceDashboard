@@ -40,11 +40,33 @@ def acquire_nonblocking_lock(lock_path: Path = LOCK_FILE) -> Iterator[None]:
 
 def write_health(payload: dict[str, Any], health_path: Path = HEALTH_FILE) -> None:
     health_path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
+    raw_auth = payload.get("gws_auth_ok") if isinstance(payload.get("gws_auth_ok"), dict) else {}
+    gws_auth_ok = {
+        "kigo": bool(raw_auth.get("kigo", False)),
+        "py": bool(raw_auth.get("py", False)),
+    }
+    record: dict[str, Any] = {
         "last_run_at": datetime.now(timezone.utc).isoformat(),
-        **payload,
+        "status": str(payload.get("status") or "ok"),
+        "gws_auth_ok": gws_auth_ok,
+        "keychain_locked": bool(payload.get("keychain_locked", False)),
+        "sources_processed": int(payload.get("sources_processed") or 0),
+        "expenses_inserted": int(payload.get("expenses_inserted") or 0),
+        "expenses_reconciled": int(payload.get("expenses_reconciled") or 0),
+        "failures": list(payload.get("failures") or []),
     }
     health_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def read_health(health_path: Path = HEALTH_FILE) -> dict[str, Any] | None:
+    """Read health.json if present and valid JSON; return None otherwise."""
+    if not health_path.exists():
+        return None
+    try:
+        data = json.loads(health_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def notify_macos(title: str, message: str) -> None:

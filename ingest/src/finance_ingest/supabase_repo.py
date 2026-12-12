@@ -57,6 +57,25 @@ class SupabaseRepo:
             for r in rows
         }
 
+    def get_processed_content_hashes(self, owner: str) -> dict[str, str]:
+        """Return {content_hash: external_id} for completed local_folder files only."""
+        rows = self._get_all(
+            "ingestion_sources",
+            {
+                "select": "channel,external_id,content_hash,status",
+                "channel": "eq.local_folder",
+                "owner": f"eq.{owner}",
+                "status": "in.(processed,skipped_transfer)",
+            },
+        )
+        return {
+            str(r["content_hash"]): str(r["external_id"])
+            for r in rows
+            if r.get("channel") in (None, "local_folder")
+            and r.get("status") in ("processed", "skipped_transfer")
+            and str(r.get("content_hash") or "").strip()
+        }
+
     def get_dynamic_since_date(self, channel: str, owner: str, default_lookback_days: int = 14) -> str:
         """Compute min(now - default_lookback, last_ok - 7d) capped at 90 days."""
         now = datetime.now(timezone.utc)
@@ -164,6 +183,51 @@ class SupabaseRepo:
         )
         r.raise_for_status()
         return r.json()
+
+    def get_status_summary(self, days: int = 30) -> dict[str, Any]:
+        """Return 30-day status counts, per-(channel, owner) watermarks, and PII-sanitized anomalies."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        rows = self._get_all(
+            "ingestion_sources",
+            {
+                "select": "id,channel,owner,parser_id,status,source_date,processed_at,parsed_count,inserted_count,reconciled_count,checksum_ok",
+                "processed_at": f"gte.{since}",
+                "order": "processed_at.desc",
+            },
+        )
+        counts_by_status: dict[str, int] = {}
+        watermarks: dict[str, str] = {}
+        anomalies: list[dict[str, Any]] = []
+        anomaly_statuses = {"needs_password", "checksum_mismatch", "failed", "notified_reminder"}
+
+        for r in rows:
+            st = str(r.get("status") or "unknown")
+            counts_by_status[st] = counts_by_status.get(st, 0) + 1
+            ch = str(r.get("channel") or "gmail")
+            ow = str(r.get("owner") or "")
+            if st == "processed" and ow:
+                wm_key = f"{ch}:{ow}"
+                ts = str(r.get("source_date") or r.get("processed_at") or "")
+                if ts and (wm_key not in watermarks or ts > watermarks[wm_key]):
+                    watermarks[wm_key] = ts
+            if st in anomaly_statuses and len(anomalies) < 20:
+                anomalies.append({
+                    "id": str(r.get("id") or ""),
+                    "channel": ch,
+                    "owner": ow,
+                    "parser_id": str(r.get("parser_id") or ""),
+                    "status": st,
+                    "source_date": r.get("source_date"),
+                    "processed_at": r.get("processed_at"),
+                })
+
+        return {
+            "days": days,
+            "total_sources": len(rows),
+            "counts_by_status": counts_by_status,
+            "watermarks": watermarks,
+            "anomalies": anomalies,
+        }
 
     def replay_source_rollback_unreviewed(self, source_id: str) -> int:
         """Delete ONLY unreviewed expenses linked to source_id and mark source failed for rerun."""

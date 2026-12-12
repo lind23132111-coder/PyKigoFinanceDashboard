@@ -132,6 +132,22 @@ def classify_transactions(
 
     for idx, tx in enumerate(results):
         meta = dict(tx.get("metadata") or {})
+        rec_rule = meta.get("recurring_rule")
+        if isinstance(rec_rule, dict) or meta.get("source_type") == "recurring":
+            rule_cfg = rec_rule if isinstance(rec_rule, dict) else {}
+            rec_cat = rule_cfg.get("category")
+            rec_goal = rule_cfg.get("goal_name")
+            rule_id = str(rule_cfg.get("rule_id") or meta.get("parser_id") or "recurring")
+            cat_id = cat_map.get(rec_cat) if isinstance(rec_cat, str) and rec_cat else None
+            goal_id = goal_map.get(rec_goal) if isinstance(rec_goal, str) and rec_goal else None
+            tx["category_id"] = cat_id
+            tx["paid_for"] = tx.get("paid_for") or "Both"
+            tx["goal_id"] = goal_id
+            tx["project_label"] = "goal" if goal_id else "general"
+            meta["classification"] = {"method": "recurring_rule", "rule_id": rule_id}
+            tx["metadata"] = meta
+            continue
+
         hit = _match_rule(tx, rules)
         if hit:
             cat_id = cat_map.get(hit["category"]) if hit.get("category") else None

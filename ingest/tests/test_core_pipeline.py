@@ -1,5 +1,9 @@
+from datetime import date
 from decimal import Decimal
+import hashlib
 import io
+import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from keyring.errors import KeyringLocked
 from pypdf import PdfWriter
@@ -22,7 +26,14 @@ from finance_ingest.reconciler import (
     sort_sources_for_processing,
 )
 from finance_ingest.classifier import classify_transactions
-from finance_ingest.config import AccountsConfig, OwnerConfig, OwnAccount, RulesConfig, ClassificationRule
+from finance_ingest.config import (
+    AccountsConfig,
+    ClassificationRule,
+    OwnAccount,
+    OwnerConfig,
+    RecurringRule,
+    RulesConfig,
+)
 from finance_ingest.keychain import (
     InvalidPdfPasswordError,
     KeychainLockedError,
@@ -31,6 +42,9 @@ from finance_ingest.keychain import (
     get_secret,
 )
 from finance_ingest import cli
+from finance_ingest import health
+from finance_ingest.gws_client import GmailAttachment, GwsAuthError
+from finance_ingest.supabase_repo import SupabaseRepo
 
 
 def _sample_accounts() -> AccountsConfig:
@@ -587,3 +601,619 @@ class TestKeychainAndCliGuards:
             fake_client.list_message_ids.assert_not_called()
             fake_client.get_metadata.assert_called_once_with("msg-only-1")
             fake_repo.ingest_source_batch.assert_not_called()
+
+
+class TestRecurringReconcilerAndClassifier:
+    def test_reconciler_recurring_case5_uses_recurring_fingerprint_and_skips_weak_dup(self):
+        existing = [
+            ExistingExpense(
+                id="exp-existing-same-amt",
+                date="2026-12-15",
+                store_name="示範房貸扣款",
+                amount=Decimal("45000"),
+                paid_by="PY",
+                is_reviewed=True,
+                einvoice_id=None,
+                reconciliation_status="statement_only",
+                metadata={},
+            )
+        ]
+        tx = ParsedTransaction(
+            date="2026-12-15",
+            posting_date=None,
+            store_name="中國信託房貸月付",
+            amount=Decimal("45000"),
+            currency="TWD",
+            source_type="recurring",
+            bank="中國信託銀行",
+            raw_flags={
+                "rule_id": "ctbc_mortgage",
+                "paid_for": "Both",
+                "category": "房貸利息",
+                "goal_name": "新家裝修",
+            },
+        )
+        plan = reconcile_source(
+            parser_id="ctbc_mortgage",
+            owner="PY",
+            period_or_ext="2026-12",
+            transactions=[tx],
+            existing_expenses=existing,
+            rules=_sample_rules(),
+        )
+        assert len(plan.reconciles) == 0
+        assert len(plan.inserts) == 1
+        ins = plan.inserts[0]
+        assert ins["source_fingerprint"] == "v1:recurring:ctbc_mortgage:PY:2026-12"
+        assert ins["reconciliation_status"] == "none"
+        assert ins["paid_for"] == "Both"
+        assert ins["is_duplicate"] is False
+        assert ins["metadata"]["recurring_rule"] == {
+            "rule_id": "ctbc_mortgage",
+            "category": "房貸利息",
+            "goal_name": "新家裝修",
+        }
+
+    def test_classifier_recurring_rule_short_circuit_skips_rules_and_llm(self):
+        txs = [
+            {
+                "date": "2026-12-15",
+                "store_name": "IKEA 示範房貸",  # Would match classification_rules if not short-circuited!
+                "amount": 45000,
+                "currency": "TWD",
+                "paid_by": "PY",
+                "paid_for": "PY",
+                "metadata": {
+                    "source_type": "recurring",
+                    "recurring_rule": {
+                        "rule_id": "ctbc_mortgage",
+                        "category": "房貸本息",
+                        "goal_name": "住宅目標",
+                    },
+                },
+            },
+            {
+                "date": "2026-12-15",
+                "store_name": "未對映房貸",
+                "amount": 12000,
+                "currency": "TWD",
+                "paid_by": "PY",
+                "paid_for": "Both",
+                "metadata": {
+                    "source_type": "recurring",
+                    "recurring_rule": {
+                        "rule_id": "other_rule",
+                        "category": "不存在分類",
+                        "goal_name": "不存在目標",
+                    },
+                },
+            },
+        ]
+        with patch("finance_ingest.classifier._call_gemini_batch") as mock_llm:
+            out = classify_transactions(
+                txs,
+                rules=_sample_rules(),
+                categories=[{"id": "cat-mort", "name": "房貸本息"}, {"id": "cat-home", "name": "軟裝家具"}],
+                goals=[{"id": "goal-house", "name": "住宅目標"}, {"id": "goal-renovation", "name": "新家裝修"}],
+                recent_reviewed=[],
+                use_llm=True,
+                gemini_api_key="dummy-key",
+            )
+            mock_llm.assert_not_called()
+
+        assert out[0]["category_id"] == "cat-mort"
+        assert out[0]["goal_id"] == "goal-house"
+        assert out[0]["project_label"] == "goal"
+        assert out[0]["paid_for"] == "PY"
+        assert out[0]["metadata"]["classification"] == {"method": "recurring_rule", "rule_id": "ctbc_mortgage"}
+
+        assert out[1]["category_id"] is None
+        assert out[1]["goal_id"] is None
+        assert out[1]["project_label"] == "general"
+        assert out[1]["paid_for"] == "Both"
+        assert out[1]["metadata"]["classification"] == {"method": "recurring_rule", "rule_id": "other_rule"}
+
+
+class TestSupabaseRepoPhase2Helpers:
+    def test_get_processed_content_hashes_filters_only_processed_and_skipped_transfer(self):
+        repo = SupabaseRepo(url="https://example.supabase.co", service_role_key="dummy", schema="dev")
+        try:
+            with patch.object(
+                repo,
+                "_get_all",
+                return_value=[
+                    {"channel": "local_folder", "external_id": "a.pdf", "content_hash": "hash_a", "status": "processed"},
+                    {"channel": "local_folder", "external_id": "b.pdf", "content_hash": "hash_b", "status": "skipped_transfer"},
+                    {"channel": "local_folder", "external_id": "c.pdf", "content_hash": "hash_c", "status": "needs_password"},
+                    {"channel": "local_folder", "external_id": "d.pdf", "content_hash": "hash_d", "status": "checksum_mismatch"},
+                    {"channel": "local_folder", "external_id": "e.pdf", "content_hash": "", "status": "processed"},
+                    {"channel": "gmail", "external_id": "msg1", "content_hash": "hash_g", "status": "processed"},
+                ],
+            ):
+                hashes = repo.get_processed_content_hashes("Kigo")
+                assert hashes == {"hash_a": "a.pdf", "hash_b": "b.pdf"}
+        finally:
+            repo.close()
+
+    def test_get_status_summary_sanitizes_pii_and_computes_counts_and_watermarks(self):
+        repo = SupabaseRepo(url="https://example.supabase.co", service_role_key="dummy", schema="dev")
+        try:
+            sample_rows = [
+                {
+                    "id": "s1",
+                    "channel": "gmail",
+                    "owner": "Kigo",
+                    "parser_id": "sinopac_cc_stmt",
+                    "status": "processed",
+                    "source_date": "2026-12-05T00:00:00+00:00",
+                    "processed_at": "2026-12-06T00:00:00+00:00",
+                    "subject_or_filename": "SENSITIVE_SUBJECT_SHOULD_NOT_LEAK",
+                    "error_message": None,
+                },
+                {
+                    "id": "s2",
+                    "channel": "local_folder",
+                    "owner": "PY",
+                    "parser_id": "fubon_cc_local",
+                    "status": "needs_password",
+                    "source_date": "2026-12-08T00:00:00+00:00",
+                    "processed_at": "2026-12-09T00:00:00+00:00",
+                    "subject_or_filename": "SENSITIVE_FILE.pdf",
+                    "error_message": "SENSITIVE_PWD_HINT",
+                },
+            ]
+            with patch.object(repo, "_get_all", return_value=sample_rows):
+                summary = repo.get_status_summary(days=30)
+            assert summary["counts_by_status"]["processed"] == 1
+            assert summary["counts_by_status"]["needs_password"] == 1
+            assert summary["watermarks"]["gmail:Kigo"] == "2026-12-05T00:00:00+00:00"
+            assert len(summary["anomalies"]) == 1
+            anom = summary["anomalies"][0]
+            assert anom["id"] == "s2"
+            assert anom["status"] == "needs_password"
+            assert "subject_or_filename" not in anom
+            assert "error_message" not in anom
+            assert "SENSITIVE" not in json.dumps(summary)
+        finally:
+            repo.close()
+
+
+class TestHealthPhase2:
+    def test_read_health_and_full_schema_for_all_statuses(self, tmp_path: Path):
+        hp = tmp_path / "health.json"
+        assert health.read_health(hp) is None
+
+        for status_val in ("ok", "partial_failure", "auth_error", "skipped_locked", "fatal"):
+            health.write_health({"status": status_val}, health_path=hp)
+            data = health.read_health(hp)
+            assert data is not None
+            assert data["status"] == status_val
+            assert "last_run_at" in data
+            assert data["gws_auth_ok"] == {"kigo": False, "py": False}
+            assert data["keychain_locked"] is False
+            assert data["sources_processed"] == 0
+            assert data["expenses_inserted"] == 0
+            assert data["expenses_reconciled"] == 0
+            assert data["failures"] == []
+
+
+class TestCliPhase2ChannelsAndOps:
+    def test_gmail_query_includes_phase2_keywords_and_excludes_payment_slip_pdf(self):
+        for kw in ("交易明細", "代扣繳", "火險", "地震險", "房貸", "利率"):
+            assert kw in cli.GMAIL_CANDIDATE_QUERY_TEMPLATE
+
+        assert cli.PARSER_PASSWORD_ROLE["dbs_cc_stmt"] == "dbs_cc"
+        assert cli.PARSER_PASSWORD_ROLE["cathay_cc_stmt"] == "id_upper"
+        assert cli.PARSER_PASSWORD_ROLE["sc_cc_stmt"] == "id_upper"
+        assert cli.PARSER_PASSWORD_ROLE["taishin_bank_stmt"] == "id_upper"
+        assert cli.PARSER_PASSWORD_ROLE["landbank_bank_stmt"] == "id_upper"
+        assert cli.PARSER_SOURCE_TYPE["ctbc_mortgage"] == "recurring"
+        assert cli.PARSER_SOURCE_TYPE["sinopac_autodebit"] == "bank_tx"
+
+        fake_repo = MagicMock()
+        fake_repo.get_source_by_id.return_value = {
+            "id": "src-pdf-1",
+            "channel": "gmail",
+            "owner": "Kigo",
+            "external_id": "msg-cathay-1",
+        }
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.get_existing_expenses.return_value = []
+
+        fake_client = MagicMock()
+        fake_client.probe_profile.return_value = "test@example.com"
+        fake_client.get_metadata.return_value = MagicMock(
+            message_id="msg-cathay-1",
+            sender="service@pxbillrc01.cathaybk.com.tw",
+            subject="國泰世華銀行信用卡2026年11月電子帳單",
+            internal_date_ms=1795400000000,
+        )
+        fake_client.get_full_message.return_value = (
+            "",
+            [
+                GmailAttachment(filename="信用卡繳款聯.pdf", mime_type="application/pdf", attachment_id="att-slip"),
+                GmailAttachment(filename="信用卡電子帳單消費明細.pdf", mime_type="application/pdf", attachment_id="att-stmt"),
+            ],
+        )
+        fake_client.download_attachment.return_value = b"%PDF-1.4"
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(_sample_accounts(), _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.GwsGmailClient", return_value=fake_client),
+            patch("finance_ingest.cli.get_secret", return_value="A123456789"),
+            patch("finance_ingest.cli.extract_pdf_text_in_memory", return_value="2026年11月\n本期新增消費 100\n2026/11/01 2026/11/02 TESTSTORE 100\n"),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--dry-run", "--source-id", "src-pdf-1"])
+            assert rc == 0
+            fake_client.download_attachment.assert_called_once_with("msg-cathay-1", "att-stmt")
+
+    def test_local_inbox_apfs_scan_sha256_dedup_unknown_pdf_no_llm_and_notification(self, tmp_path: Path):
+        inbox_kigo = tmp_path / "Kigo"
+        inbox_kigo.mkdir(parents=True)
+        # Valid Fubon PDF (uppercase .PDF tests APFS case-insensitive scan)
+        valid_pdf = inbox_kigo / "fubon_202611.PDF"
+        valid_pdf.write_bytes(b"VALID_FUBON_BYTES")
+        dup_pdf = inbox_kigo / "fubon_copy.pdf"
+        dup_pdf.write_bytes(b"VALID_FUBON_BYTES")
+        unknown_pdf = inbox_kigo / "random_scan.pdf"
+        unknown_pdf.write_bytes(b"UNKNOWN_PDF_BYTES")
+
+        valid_hash = hashlib.sha256(b"VALID_FUBON_BYTES").hexdigest()
+
+        accounts = AccountsConfig(
+            owners={
+                "Kigo": OwnerConfig(
+                    owner="Kigo",
+                    gws_config_dir="~/.config/gws-kigo",
+                    local_inbox_dir=str(inbox_kigo),
+                    keychain_keys={"id_upper": "kigo_id_upper"},
+                )
+            }
+        )
+        fake_repo = MagicMock()
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.get_processed_content_hashes.return_value = {}
+        fake_repo.get_existing_expenses.return_value = []
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-loc-1", "inserted": 1, "reconciled": 0}
+
+        def fake_extract(raw_bytes: bytes, password: str | None = None) -> str:
+            if raw_bytes == b"VALID_FUBON_BYTES":
+                return "台北富邦銀行 2026年11月 信用卡對帳單\n本期新增消費 500\n2026/11/05 2026/11/06 示範商店 500\n"
+            return "Some unrelated document without bank headers"
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.get_secret", return_value="A123456789"),
+            patch("finance_ingest.cli.extract_pdf_text_in_memory", side_effect=fake_extract),
+            patch("finance_ingest.cli.classify_transactions", side_effect=lambda txs, **kw: txs) as mock_cls,
+            patch("finance_ingest.cli.write_health") as mock_health,
+            patch("finance_ingest.cli.notify_macos") as mock_notify,
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--owner", "kigo", "--channel", "local_folder"])
+            assert rc == 1  # partial_failure because random_scan.pdf failed unknown-format check
+
+        # Verify: fubon_202611.PDF processed, fubon_copy.pdf skipped_duplicate, random_scan.pdf failed without LLM
+        batch_calls = fake_repo.ingest_source_batch.call_args_list
+        statuses = {c.args[0]["external_id"]: c.args[0]["status"] for c in batch_calls}
+        assert statuses["fubon_202611.PDF"] == "processed"
+        assert statuses["fubon_copy.pdf"] == "skipped_duplicate"
+        assert statuses["random_scan.pdf"] == "failed"
+        assert "Unknown local PDF format" in next(
+            c.args[0]["error_message"] for c in batch_calls if c.args[0]["external_id"] == "random_scan.pdf"
+        )
+        # Gemini/classifier must only be called once (for valid Fubon tx), never for unknown PDF
+        assert mock_cls.call_count == 1
+        # macOS notification fired for fubon_cc_local insert
+        assert any("入帳完成" in str(c.args[0]) for c in mock_notify.call_args_list)
+        assert mock_health.call_args.args[0]["status"] == "partial_failure"
+        assert valid_hash in [c.args[0].get("content_hash") for c in batch_calls]
+
+    def test_recurring_channel_and_source_id_dispatch(self):
+        rules = RulesConfig(
+            recurring_rules=[
+                RecurringRule(
+                    id="ctbc_mortgage",
+                    enabled=True,
+                    owner="PY",
+                    paid_for="Both",
+                    day_of_month=15,
+                    store_name="中國信託房貸月付",
+                    amount=45000,
+                    category="房貸本息",
+                    goal_name=None,
+                    start_month="2026-10",
+                )
+            ]
+        )
+        accounts = _sample_accounts()
+        fake_repo = MagicMock()
+        fake_repo.get_categories.return_value = [{"id": "cat-mort", "name": "房貸本息"}]
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {
+            ("recurring", "ctbc_mortgage:2026-10", 0): "processed",
+            ("recurring", "ctbc_mortgage:2026-11", 0): "skipped_duplicate",
+        }
+        fake_repo.get_existing_expenses.return_value = []
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-rec-1", "inserted": 1, "reconciled": 0}
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, rules)),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.write_health") as mock_health,
+            patch("finance_ingest.cli._today", return_value=date(2026, 12, 20)),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--owner", "py", "--channel", "recurring"])
+            assert rc == 0
+
+        assert fake_repo.ingest_source_batch.call_count == 1
+        src_arg, inserts_arg, _ = fake_repo.ingest_source_batch.call_args.args
+        assert src_arg["channel"] == "recurring"
+        assert src_arg["parser_id"] == "ctbc_mortgage"
+        assert src_arg["external_id"] == "ctbc_mortgage:2026-12"
+        assert inserts_arg[0]["source_fingerprint"] == "v1:recurring:ctbc_mortgage:PY:2026-12"
+        assert inserts_arg[0]["category_id"] == "cat-mort"
+        assert mock_health.call_args.args[0]["status"] == "ok"
+
+        # Now test --source-id dispatch for recurring past month (even if today is early in another month)
+        fake_repo.reset_mock()
+        fake_repo.get_source_by_id.return_value = {
+            "id": "src-rec-past",
+            "channel": "recurring",
+            "owner": "PY",
+            "external_id": "ctbc_mortgage:2026-10",
+        }
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-rec-past", "inserted": 1, "reconciled": 0}
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, rules)),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.write_health"),
+            patch("finance_ingest.cli._today", return_value=date(2026, 10, 1)),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--source-id", "src-rec-past"])
+            assert rc == 0
+        assert fake_repo.ingest_source_batch.call_count == 1
+        assert fake_repo.ingest_source_batch.call_args.args[0]["external_id"] == "ctbc_mortgage:2026-10"
+
+    def test_auth_error_health_status_and_status_command_json(self, tmp_path: Path, capsys):
+        fake_repo = MagicMock()
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_client = MagicMock()
+        fake_client.probe_profile.side_effect = GwsAuthError("expired")
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(_sample_accounts(), _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.GwsGmailClient", return_value=fake_client),
+            patch("finance_ingest.cli.write_health") as mock_health,
+            patch("finance_ingest.cli.notify_macos"),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--channel", "gmail"])
+            assert rc == 1
+            assert mock_health.call_args.args[0]["status"] == "auth_error"
+
+        # Status --json output
+        inbox_kigo = tmp_path / "Kigo"
+        inbox_kigo.mkdir()
+        (inbox_kigo / "pending.pdf").write_bytes(b"PDF")
+        accounts = AccountsConfig(
+            owners={
+                "Kigo": OwnerConfig(
+                    owner="Kigo",
+                    gws_config_dir="~/.config/gws-kigo",
+                    local_inbox_dir=str(inbox_kigo),
+                )
+            }
+        )
+        fake_repo.get_status_summary.return_value = {
+            "days": 30,
+            "total_sources": 2,
+            "counts_by_status": {"processed": 2},
+            "watermarks": {"gmail:Kigo": "2026-12-10T00:00:00+00:00"},
+            "anomalies": [],
+        }
+        fake_repo.get_processed_source_keys.return_value = {}
+        hp = tmp_path / "health.json"
+        health.write_health({"status": "ok"}, health_path=hp)
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.read_health", return_value=health.read_health(hp)),
+        ):
+            rc = cli.main(["status", "--schema", "dev", "--json"])
+            assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["health"]["status"] == "ok"
+        assert payload["counts_by_status"]["processed"] == 2
+        assert payload["local_inbox_pending"]["Kigo"] == 1
+
+    def test_local_folder_source_id_replay_bypasses_self_hash_and_keychain_locked(self, tmp_path: Path):
+        inbox_kigo = tmp_path / "Kigo"
+        inbox_kigo.mkdir()
+        pdf_path = inbox_kigo / "fubon_202611.pdf"
+        pdf_bytes = b"FUBON_REPLAY_BYTES"
+        pdf_path.write_bytes(pdf_bytes)
+        pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+
+        accounts = AccountsConfig(
+            owners={
+                "Kigo": OwnerConfig(
+                    owner="Kigo",
+                    gws_config_dir="~/.config/gws-kigo",
+                    local_inbox_dir=str(inbox_kigo),
+                    keychain_keys={"id_upper": "kigo_id_upper"},
+                )
+            }
+        )
+        fake_repo = MagicMock()
+        fake_repo.get_source_by_id.return_value = {
+            "id": "src-loc-replay",
+            "channel": "local_folder",
+            "owner": "Kigo",
+            "external_id": "fubon_202611.pdf",
+        }
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {("local_folder", "fubon_202611.pdf", 0): "processed"}
+        fake_repo.get_processed_content_hashes.return_value = {pdf_hash: "fubon_202611.pdf"}
+        fake_repo.get_existing_expenses.return_value = []
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-loc-replay", "inserted": 1, "reconciled": 0}
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.get_secret", return_value="A123456789"),
+            patch(
+                "finance_ingest.cli.extract_pdf_text_in_memory",
+                return_value="台北富邦銀行 2026年11月 信用卡對帳單\n本期新增消費 200\n2026/11/05 2026/11/06 示範商店 200\n",
+            ),
+            patch("finance_ingest.cli.write_health"),
+            patch("finance_ingest.cli.notify_macos"),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--source-id", "src-loc-replay"])
+            assert rc == 0
+        assert fake_repo.ingest_source_batch.call_args.args[0]["status"] == "processed"
+
+        # KeychainLockedError in local_folder does not write needs_password and exits 1
+        fake_repo.reset_mock()
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.get_processed_content_hashes.return_value = {}
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.get_secret", side_effect=KeychainLockedError("locked")),
+            patch("finance_ingest.cli.write_health") as mock_health,
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--owner", "kigo", "--channel", "local_folder"])
+            assert rc == 1
+            fake_repo.ingest_source_batch.assert_not_called()
+            assert mock_health.call_args.args[0]["keychain_locked"] is True
+            assert mock_health.call_args.args[0]["status"] == "partial_failure"
+
+    def test_fatal_error_writes_fatal_health_and_exits_2(self):
+        fake_repo = MagicMock()
+        fake_repo.get_categories.side_effect = RuntimeError("db connection lost")
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(_sample_accounts(), _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.write_health") as mock_health,
+        ):
+            rc = cli.main(["run", "--schema", "dev"])
+            assert rc == 2
+            assert mock_health.call_args.args[0]["status"] == "fatal"
+
+    def test_notified_reminder_maps_semantic_parser_id_for_fubon_cathay_ctbc(self):
+        accounts = AccountsConfig(
+            owners={
+                "Kigo": OwnerConfig(
+                    owner="Kigo",
+                    gws_config_dir="~/.config/gws-kigo",
+                    local_inbox_dir="",
+                )
+            }
+        )
+        fake_repo = MagicMock()
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.get_existing_expenses.return_value = []
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-rem", "inserted": 0, "reconciled": 0}
+
+        fake_client = MagicMock()
+        fake_client.probe_profile.return_value = "test@example.com"
+        fake_client.list_message_ids.return_value = ["m-fubon", "m-cathay", "m-ctbc"]
+        fake_client.get_metadata.side_effect = [
+            MagicMock(
+                message_id="m-fubon",
+                sender="rs@cf.taipeifubon.com.tw",
+                subject="台北富邦銀行2026年12月信用卡帳單",
+                internal_date_ms=1795400000000,
+            ),
+            MagicMock(
+                message_id="m-cathay",
+                sender="service@pxbillrc01.cathaybk.com.tw",
+                subject="國泰世華銀行2026年12月綜合對帳單",
+                internal_date_ms=1795400100000,
+            ),
+            MagicMock(
+                message_id="m-ctbc",
+                sender="bank.csc@inib.ctbcbank.com",
+                subject="房貸利率調整通知",
+                internal_date_ms=1795400200000,
+            ),
+        ]
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(accounts, _sample_rules())),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.GwsGmailClient", return_value=fake_client),
+            patch("finance_ingest.cli.write_health"),
+            patch("finance_ingest.cli.notify_macos"),
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--owner", "kigo", "--channel", "gmail"])
+            assert rc == 0
+
+        persisted = {c.args[0]["external_id"]: c.args[0] for c in fake_repo.ingest_source_batch.call_args_list}
+        assert persisted["m-fubon"]["status"] == "notified_reminder"
+        assert persisted["m-fubon"]["parser_id"] == "fubon_cc_local"
+        assert persisted["m-cathay"]["status"] == "notified_reminder"
+        assert persisted["m-cathay"]["parser_id"] == "cathay_bank_stmt"
+        assert persisted["m-ctbc"]["status"] == "notified_reminder"
+        assert persisted["m-ctbc"]["parser_id"] == "ctbc_mortgage"
+
+    def test_recurring_source_id_malformed_ym_isolates_as_partial_failure_not_fatal(self):
+        rules = RulesConfig(
+            recurring_rules=[
+                RecurringRule(
+                    id="ctbc_mortgage",
+                    enabled=True,
+                    owner="PY",
+                    paid_for="Both",
+                    day_of_month=15,
+                    store_name="中國信託房貸月付",
+                    amount=45000,
+                    category=None,
+                    goal_name=None,
+                    start_month="2026-10",
+                )
+            ]
+        )
+        fake_repo = MagicMock()
+        fake_repo.get_source_by_id.return_value = {
+            "id": "src-bad-ym",
+            "channel": "recurring",
+            "owner": "PY",
+            "external_id": "ctbc_mortgage:BAD_YM",
+        }
+        fake_repo.get_categories.return_value = []
+        fake_repo.get_goals.return_value = []
+        fake_repo.get_recent_reviewed_expenses.return_value = []
+        fake_repo.get_processed_source_keys.return_value = {}
+        fake_repo.get_existing_expenses.return_value = []
+
+        with (
+            patch("finance_ingest.cli._load_configs", return_value=(_sample_accounts(), rules)),
+            patch("finance_ingest.cli._make_repo", return_value=fake_repo),
+            patch("finance_ingest.cli.write_health") as mock_health,
+        ):
+            rc = cli.main(["run", "--schema", "dev", "--source-id", "src-bad-ym"])
+            assert rc == 1
+            assert mock_health.call_args.args[0]["status"] == "partial_failure"
+            assert len(mock_health.call_args.args[0]["failures"]) == 1
+            assert fake_repo.ingest_source_batch.call_args.args[0]["status"] == "failed"
+
+
+

@@ -12,6 +12,7 @@ from rapidfuzz import fuzz
 from finance_ingest.config import RulesConfig
 from finance_ingest.parsers.base import (
     ParsedTransaction,
+    build_recurring_fingerprint,
     compute_fingerprint,
     normalize_store_name,
 )
@@ -457,6 +458,34 @@ def reconcile_source(
                 "is_duplicate": dup_target is not None,
                 "einvoice_id": tx.einvoice_id,
                 "reconciliation_status": "invoice_only",
+                "metadata": meta,
+            })
+            continue
+
+        # Case 5: Recurring scheduled rules (idempotent via v1:recurring:{rule_id}:{owner}:{YYYY-MM})
+        if tx.source_type == "recurring":
+            rule_id = str(tx.raw_flags.get("rule_id") or parser_id)
+            rec_fp = build_recurring_fingerprint(rule_id, owner, period_or_ext)
+            meta["recurring_rule"] = {
+                "rule_id": rule_id,
+                "category": tx.raw_flags.get("category"),
+                "goal_name": tx.raw_flags.get("goal_name"),
+            }
+            plan.inserts.append({
+                "source_fingerprint": rec_fp,
+                "source_type": tx.source_type,
+                "date": tx.date,
+                "store_name": tx.store_name,
+                "amount": float(tx.amount),
+                "currency": tx.currency,
+                "paid_by": owner,
+                "paid_for": tx.raw_flags.get("paid_for") or "Both",
+                "project_label": "general",
+                "goal_id": None,
+                "category_id": None,
+                "is_duplicate": False,
+                "einvoice_id": None,
+                "reconciliation_status": "none",
                 "metadata": meta,
             })
 

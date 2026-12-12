@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import getpass
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 from dotenv import load_dotenv
@@ -26,6 +28,7 @@ from finance_ingest.health import (
     AlreadyRunningError,
     acquire_nonblocking_lock,
     notify_macos,
+    read_health,
     write_health,
 )
 from finance_ingest.keychain import (
@@ -37,17 +40,33 @@ from finance_ingest.keychain import (
     set_secret,
 )
 from finance_ingest.parsers.base import StatementResult
+from finance_ingest.parsers.cathay import parse_cathay_cc_stmt_text
+from finance_ingest.parsers.ctbc import (
+    generate_recurring_mortgage_transactions,
+    parse_ctbc_mortgage_event_html,
+)
+from finance_ingest.parsers.dbs import parse_dbs_cc_stmt_text
+from finance_ingest.parsers.fubon import is_fubon_cc_pdf_text, parse_fubon_cc_stmt_text
 from finance_ingest.parsers.hsbc import parse_hsbc_cc_instant_html, parse_hsbc_stmt_text
+from finance_ingest.parsers.landbank import parse_landbank_bank_stmt_text
 from finance_ingest.parsers.mof_einvoice import parse_mof_einvoice_bytes
-from finance_ingest.parsers.sc import parse_sc_bank_stmt_text, parse_sc_transfer_tx_html
+from finance_ingest.parsers.sc import (
+    parse_sc_bank_stmt_text,
+    parse_sc_cc_stmt_text,
+    parse_sc_transfer_tx_html,
+)
 from finance_ingest.parsers.sinopac import (
+    parse_sinopac_autodebit_html,
     parse_sinopac_bank_stmt_text,
     parse_sinopac_cc_instant_html,
     parse_sinopac_cc_stmt_text,
     parse_sinopac_dawho_tx_html,
 )
-from finance_ingest.parsers.taishin import parse_taishin_cc_stmt_text
-from finance_ingest.reconciler import reconcile_source, sort_sources_for_processing
+from finance_ingest.parsers.taishin import (
+    parse_taishin_bank_stmt_text,
+    parse_taishin_cc_stmt_text,
+)
+from finance_ingest.reconciler import ExistingExpense, reconcile_source, sort_sources_for_processing
 from finance_ingest.router import route_gmail_message
 from finance_ingest.supabase_repo import SupabaseRepo
 from finance_ingest.transfer_filter import filter_non_expenses
@@ -58,22 +77,40 @@ DEFAULT_ACCOUNTS_PATH = INGEST_ROOT / "config" / "accounts.yaml"
 FALLBACK_ACCOUNTS_PATH = INGEST_ROOT / "config" / "accounts.example.yaml"
 DEFAULT_RULES_PATH = INGEST_ROOT / "config" / "rules.yaml"
 
-GMAIL_CANDIDATE_QUERY_TEMPLATE = (
-    "(電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整) "
-    "after:{since_slash}"
+GMAIL_KEYWORDS = (
+    "電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 "
+    "OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整 "
+    "OR 交易明細 OR 代扣繳 OR 火險 OR 地震險 OR 房貸 OR 利率"
 )
+GMAIL_CANDIDATE_QUERY_TEMPLATE = f"({GMAIL_KEYWORDS}) after:{{since_slash}}"
 
-PHASE1_PARSERS = {
+SKIP_DONE_STATUSES = {
+    "processed",
+    "skipped_excluded",
+    "skipped_transfer",
+    "skipped_duplicate",
+    "notified_reminder",
+}
+RETRYABLE_FAILED_STATUSES = {"failed", "needs_password", "checksum_mismatch"}
+
+SUPPORTED_GMAIL_PARSERS = {
     "mof_einvoice",
     "sinopac_cc_instant",
     "sinopac_cc_stmt",
     "sinopac_dawho_tx",
     "sinopac_bank_stmt",
+    "sinopac_autodebit",
     "hsbc_cc_instant",
     "hsbc_stmt",
     "taishin_cc_stmt",
+    "taishin_bank_stmt",
     "sc_bank_stmt",
+    "sc_cc_stmt",
     "sc_transfer_tx",
+    "dbs_cc_stmt",
+    "cathay_cc_stmt",
+    "landbank_bank_stmt",
+    "ctbc_mortgage",
 }
 
 PARSER_PASSWORD_ROLE = {
@@ -81,7 +118,12 @@ PARSER_PASSWORD_ROLE = {
     "sinopac_bank_stmt": "id_upper",
     "hsbc_stmt": "hsbc_stmt",
     "taishin_cc_stmt": "taishin_cc",
+    "taishin_bank_stmt": "id_upper",
     "sc_bank_stmt": "id_upper",
+    "sc_cc_stmt": "id_upper",
+    "dbs_cc_stmt": "dbs_cc",
+    "cathay_cc_stmt": "id_upper",
+    "landbank_bank_stmt": "id_upper",
 }
 
 PARSER_SOURCE_TYPE = {
@@ -89,13 +131,37 @@ PARSER_SOURCE_TYPE = {
     "hsbc_cc_instant": "cc_instant",
     "sinopac_dawho_tx": "bank_tx",
     "sc_transfer_tx": "bank_tx",
+    "sinopac_autodebit": "bank_tx",
+    "ctbc_mortgage": "recurring",
     "sinopac_cc_stmt": "cc_stmt",
     "taishin_cc_stmt": "cc_stmt",
     "hsbc_stmt": "cc_stmt",
+    "dbs_cc_stmt": "cc_stmt",
+    "cathay_cc_stmt": "cc_stmt",
+    "sc_cc_stmt": "cc_stmt",
+    "fubon_cc_local": "cc_stmt",
     "sinopac_bank_stmt": "bank_stmt",
     "sc_bank_stmt": "bank_stmt",
+    "taishin_bank_stmt": "bank_stmt",
+    "landbank_bank_stmt": "bank_stmt",
     "mof_einvoice": "mof_einvoice",
 }
+
+
+def _today() -> date:
+    return date.today()
+
+
+def _resolve_reminder_parser_id(sender: str, subject: str) -> str:
+    s_from = (sender or "").lower()
+    _ = subject or ""
+    if "taipeifubon.com.tw" in s_from:
+        return "fubon_cc_local"
+    if "cathaybk.com.tw" in s_from:
+        return "cathay_bank_stmt"
+    if "ctbcbank.com" in s_from:
+        return "ctbc_mortgage"
+    return "notified_reminder"
 
 
 def _load_configs() -> tuple[AccountsConfig, RulesConfig]:
@@ -143,7 +209,7 @@ def cmd_audit_gmail(args: argparse.Namespace) -> int:
         email = client.probe_profile()
         print(f"\n=== Audit {cfg.owner} ({email}) — last {args.days} days ===")
         mids = client.list_message_ids(
-            f"(電子帳單 OR 對帳單 OR 月結單 OR 消費通知 OR 轉帳通知 OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整) newer_than:{args.days}d",
+            f"({GMAIL_KEYWORDS}) newer_than:{args.days}d",
             max_results=120,
         )
         by_route: dict[str, int] = defaultdict(int)
@@ -168,10 +234,14 @@ def _parse_gmail_item(
         return parse_sinopac_cc_instant_html(html_body, owner=owner_lit)
     if parser_id == "sinopac_dawho_tx":
         return parse_sinopac_dawho_tx_html(html_body, owner=owner_lit)
+    if parser_id == "sinopac_autodebit":
+        return parse_sinopac_autodebit_html(html_body, owner=owner_lit)
     if parser_id == "hsbc_cc_instant":
         return parse_hsbc_cc_instant_html(html_body, owner=owner_lit)
     if parser_id == "sc_transfer_tx":
         return parse_sc_transfer_tx_html(html_body, owner=owner_lit)
+    if parser_id == "ctbc_mortgage":
+        return parse_ctbc_mortgage_event_html(html_body, owner=owner_lit)
     if parser_id == "mof_einvoice":
         if not attachment_bytes:
             raise ValueError("MOF e-invoice email missing attachment")
@@ -196,9 +266,602 @@ def _parse_gmail_item(
         return parse_hsbc_stmt_text(pdf_text, owner=owner_lit)
     if parser_id == "taishin_cc_stmt":
         return parse_taishin_cc_stmt_text(pdf_text, owner=owner_lit)
+    if parser_id == "taishin_bank_stmt":
+        return parse_taishin_bank_stmt_text(pdf_text, owner=owner_lit)
     if parser_id == "sc_bank_stmt":
         return parse_sc_bank_stmt_text(pdf_text, owner=owner_lit)
-    raise ValueError(f"Unsupported Phase 1 parser: {parser_id}")
+    if parser_id == "sc_cc_stmt":
+        return parse_sc_cc_stmt_text(pdf_text, owner=owner_lit)
+    if parser_id == "dbs_cc_stmt":
+        return parse_dbs_cc_stmt_text(pdf_text, owner=owner_lit)
+    if parser_id == "cathay_cc_stmt":
+        return parse_cathay_cc_stmt_text(pdf_text, owner=owner_lit)
+    if parser_id == "landbank_bank_stmt":
+        return parse_landbank_bank_stmt_text(pdf_text, owner=owner_lit)
+    raise ValueError(f"Unsupported parser: {parser_id}")
+
+
+def _ingest_parsed_result(
+    *,
+    parsed: StatementResult,
+    src_base: dict[str, Any],
+    period_or_ext: str,
+    label: str,
+    owner_cfg: OwnerConfig,
+    accounts: AccountsConfig,
+    rules: RulesConfig,
+    repo: SupabaseRepo,
+    existing: list[ExistingExpense],
+    categories: list[dict[str, Any]],
+    goals: list[dict[str, Any]],
+    recent_reviewed: list[dict[str, Any]],
+    use_llm: bool,
+    gemini_key: str | None,
+    dry_run: bool,
+    allow_checksum_mismatch: bool,
+    health: dict[str, Any],
+) -> tuple[str, bool, bool, list[ExistingExpense]]:
+    """Run checksum -> transfer filter -> reconcile -> classify -> DB atomic RPC for one parsed source."""
+    parser_id = parsed.parser_id
+    if parsed.checksum_ok is False and not allow_checksum_mismatch:
+        health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": "checksum_mismatch"})
+        if not dry_run:
+            repo.ingest_source_batch(
+                {
+                    **src_base,
+                    "status": "checksum_mismatch",
+                    "parsed_count": len(parsed.transactions),
+                    "checksum_ok": False,
+                    "checksum_details": [c.to_dict() for c in parsed.checksums],
+                    "error_message": "Statement total checksum mismatch",
+                },
+                [],
+                [],
+            )
+            notify_macos("Finance Ingest Checksum 異常", f"{owner_cfg.owner} {parser_id} 帳單總額驗算不符")
+        return "checksum_mismatch", True, False, existing
+
+    kept, skipped = filter_non_expenses(parsed.transactions, accounts)
+    if not kept and skipped:
+        if not dry_run:
+            repo.ingest_source_batch(
+                {
+                    **src_base,
+                    "status": "skipped_transfer",
+                    "parsed_count": len(parsed.transactions),
+                    "checksum_ok": parsed.checksum_ok,
+                    "checksum_details": [c.to_dict() for c in parsed.checksums],
+                },
+                [],
+                [],
+            )
+        return "skipped_transfer", False, False, existing
+
+    plan = reconcile_source(
+        parser_id=parser_id,
+        owner=owner_cfg.owner,
+        period_or_ext=period_or_ext,
+        transactions=kept,
+        existing_expenses=existing,
+        rules=rules,
+    )
+    classified_inserts = classify_transactions(
+        plan.inserts,
+        rules=rules,
+        categories=categories,
+        goals=goals,
+        recent_reviewed=recent_reviewed,
+        use_llm=use_llm,
+        gemini_api_key=gemini_key,
+    )
+
+    # Re-classify unreviewed expenses enriched with e-invoice line items
+    existing_by_id = {e.id: e for e in existing}
+    enriched_reconciles = list(plan.reconciles)
+    reclass_targets: list[tuple[int, dict[str, Any]]] = []
+    for r_idx, rec_item in enumerate(enriched_reconciles):
+        patch_items = (rec_item.get("metadata_patch") or {}).get("items") or []
+        target_exp = existing_by_id.get(str(rec_item.get("target_expense_id") or ""))
+        if patch_items and target_exp and not target_exp.is_reviewed:
+            reclass_targets.append((r_idx, {
+                "date": target_exp.date,
+                "store_name": target_exp.store_name,
+                "amount": float(target_exp.amount),
+                "currency": "TWD",
+                "paid_by": target_exp.paid_by,
+                "metadata": {**target_exp.metadata, "items": patch_items},
+            }))
+    if reclass_targets:
+        reclassified = classify_transactions(
+            [t for _, t in reclass_targets],
+            rules=rules,
+            categories=categories,
+            goals=goals,
+            recent_reviewed=recent_reviewed,
+            use_llm=use_llm,
+            gemini_api_key=gemini_key,
+        )
+        for (r_idx, _), new_cls in zip(reclass_targets, reclassified):
+            if new_cls.get("category_id"):
+                enriched_reconciles[r_idx] = {
+                    **enriched_reconciles[r_idx],
+                    "suggested_category_id": new_cls["category_id"],
+                }
+
+    if dry_run:
+        print(
+            f"[DRY-RUN] {owner_cfg.owner} {parser_id} ({label[:35]}): "
+            f"parsed={len(parsed.transactions)}, kept={len(kept)}, skipped_xfer={len(skipped)}, "
+            f"inserts={len(classified_inserts)}, reconciles={len(enriched_reconciles)}, checksum_ok={parsed.checksum_ok}"
+        )
+        return "dry_run", False, False, existing
+
+    res = repo.ingest_source_batch(
+        {
+            **src_base,
+            "status": "processed",
+            "parsed_count": len(parsed.transactions),
+            "checksum_ok": parsed.checksum_ok,
+            "checksum_details": [c.to_dict() for c in parsed.checksums],
+        },
+        classified_inserts,
+        enriched_reconciles,
+    )
+    ins = int(res.get("inserted") or 0)
+    rec = int(res.get("reconciled") or 0)
+    health["sources_processed"] += 1
+    health["expenses_inserted"] += ins
+    health["expenses_reconciled"] += rec
+    stmt_inserted = (parser_id.endswith("_stmt") or parser_id == "fubon_cc_local") and ins > 0
+    refreshed = repo.get_existing_expenses(since_date="2025-01-01")
+    return "processed", False, stmt_inserted, refreshed
+
+
+def _run_gmail_for_owner(
+    *,
+    owner_cfg: OwnerConfig,
+    args: argparse.Namespace,
+    scoped_source: dict[str, Any] | None,
+    processed_map: dict[tuple[str, str, int], str],
+    accounts: AccountsConfig,
+    rules: RulesConfig,
+    repo: SupabaseRepo,
+    existing: list[ExistingExpense],
+    categories: list[dict[str, Any]],
+    goals: list[dict[str, Any]],
+    recent_reviewed: list[dict[str, Any]],
+    use_llm: bool,
+    gemini_key: str | None,
+    health: dict[str, Any],
+) -> tuple[bool, bool, bool, list[ExistingExpense]]:
+    """Run Gmail ingestion for one owner. Returns (had_auth_error, had_partial_failure, had_stmt_insert, existing)."""
+    owner_key = owner_cfg.owner.lower()
+    had_auth_error = False
+    had_partial_failure = False
+    had_stmt_insert = False
+
+    client = GwsGmailClient(owner_cfg.gws_config_dir)
+    try:
+        client.probe_profile()
+        health["gws_auth_ok"][owner_key] = True
+    except GwsAuthError as exc:
+        health["gws_auth_ok"][owner_key] = False
+        health["failures"].append({"owner": owner_cfg.owner, "channel": "gmail", "error": str(exc)})
+        had_auth_error = True
+        had_partial_failure = True
+        if not args.dry_run:
+            notify_macos("Finance Ingest Auth Error", f"{owner_cfg.owner} Gmail 授權失效，請重跑 gws auth login")
+        return had_auth_error, had_partial_failure, had_stmt_insert, existing
+
+    if scoped_source:
+        mids = [str(scoped_source["external_id"])]
+    else:
+        since_iso = args.since or repo.get_dynamic_since_date("gmail", owner_cfg.owner, args.lookback_days)
+        since_slash = since_iso.replace("-", "/")
+        mids = client.list_message_ids(GMAIL_CANDIDATE_QUERY_TEMPLATE.format(since_slash=since_slash), max_results=200)
+
+    candidates: list[dict[str, Any]] = []
+    for mid in mids:
+        if not scoped_source:
+            prev_status = processed_map.get(("gmail", mid, 0))
+            if prev_status in SKIP_DONE_STATUSES:
+                continue
+            if prev_status in RETRYABLE_FAILED_STATUSES and not args.reprocess_failed:
+                continue
+        md = client.get_metadata(mid)
+        parser_id = route_gmail_message(md.sender, md.subject, [])
+        if parser_id == "unknown":
+            continue
+        src_dt = datetime.fromtimestamp(md.internal_date_ms / 1000.0, tz=timezone.utc).isoformat() if md.internal_date_ms else None
+        candidates.append({
+            "mid": mid,
+            "parser_id": parser_id,
+            "source_type": PARSER_SOURCE_TYPE.get(parser_id, "other"),
+            "source_date": src_dt or "",
+            "sender": md.sender,
+            "subject": md.subject,
+        })
+
+    ordered = sort_sources_for_processing(candidates)
+
+    for item in ordered:
+        mid = item["mid"]
+        parser_id = item["parser_id"]
+        persisted_parser_id = (
+            _resolve_reminder_parser_id(str(item.get("sender") or ""), str(item.get("subject") or ""))
+            if parser_id == "notified_reminder"
+            else parser_id
+        )
+        src_base = {
+            "channel": "gmail",
+            "owner": owner_cfg.owner,
+            "external_id": mid,
+            "attachment_index": 0,
+            "content_hash": None,
+            "parser_id": persisted_parser_id,
+            "source_date": item["source_date"] or None,
+            "subject_or_filename": item["subject"][:160],
+        }
+
+        if parser_id in ("excluded_list", "notified_reminder"):
+            status = "skipped_excluded" if parser_id == "excluded_list" else "notified_reminder"
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": status}, [], [])
+                if status == "notified_reminder":
+                    notify_macos("Finance Ingest 帳單提醒", f"{owner_cfg.owner}: {item['subject'][:60]}")
+            continue
+
+        if parser_id not in SUPPORTED_GMAIL_PARSERS:
+            continue
+
+        try:
+            html_body, attachments = client.get_full_message(mid)
+            att_bytes: bytes | None = None
+            if parser_id == "mof_einvoice":
+                target_att = next(
+                    (a for a in attachments if a.filename.lower().endswith((".csv", ".txt"))),
+                    attachments[0] if attachments else None,
+                )
+                if target_att:
+                    att_bytes = client.download_attachment(mid, target_att.attachment_id)
+            elif parser_id in PARSER_PASSWORD_ROLE:
+                target_att = next(
+                    (
+                        a for a in attachments
+                        if a.filename.lower().endswith(".pdf")
+                        and "paymentslip" not in a.filename.lower()
+                        and "繳款聯" not in a.filename
+                    ),
+                    None,
+                )
+                if target_att:
+                    att_bytes = client.download_attachment(mid, target_att.attachment_id)
+
+            if att_bytes:
+                src_base["content_hash"] = hashlib.sha256(att_bytes).hexdigest()
+
+            parsed = _parse_gmail_item(
+                parser_id=parser_id,
+                owner_cfg=owner_cfg,
+                html_body=html_body,
+                attachment_bytes=att_bytes,
+            )
+
+            _, partial, stmt_ins, existing = _ingest_parsed_result(
+                parsed=parsed,
+                src_base=src_base,
+                period_or_ext=parsed.statement_period or mid,
+                label=item["subject"],
+                owner_cfg=owner_cfg,
+                accounts=accounts,
+                rules=rules,
+                repo=repo,
+                existing=existing,
+                categories=categories,
+                goals=goals,
+                recent_reviewed=recent_reviewed,
+                use_llm=use_llm,
+                gemini_key=gemini_key,
+                dry_run=args.dry_run,
+                allow_checksum_mismatch=args.allow_checksum_mismatch,
+                health=health,
+            )
+            if partial:
+                had_partial_failure = True
+            if stmt_ins:
+                had_stmt_insert = True
+
+        except KeychainLockedError:
+            health["keychain_locked"] = True
+            had_partial_failure = True
+            break
+        except (KeychainNotFoundError, InvalidPdfPasswordError) as exc:
+            had_partial_failure = True
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": str(exc)})
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": "needs_password", "error_message": str(exc)[:200]}, [], [])
+                notify_macos("Finance Ingest 需補密碼", f"{owner_cfg.owner} {parser_id} 解密失敗")
+        except Exception as exc:
+            had_partial_failure = True
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": str(exc)})
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": "failed", "error_message": str(exc)[:200]}, [], [])
+
+    return had_auth_error, had_partial_failure, had_stmt_insert, existing
+
+
+def _run_local_folder_for_owner(
+    *,
+    owner_cfg: OwnerConfig,
+    args: argparse.Namespace,
+    scoped_source: dict[str, Any] | None,
+    processed_map: dict[tuple[str, str, int], str],
+    accounts: AccountsConfig,
+    rules: RulesConfig,
+    repo: SupabaseRepo,
+    existing: list[ExistingExpense],
+    categories: list[dict[str, Any]],
+    goals: list[dict[str, Any]],
+    recent_reviewed: list[dict[str, Any]],
+    use_llm: bool,
+    gemini_key: str | None,
+    health: dict[str, Any],
+) -> tuple[bool, bool, list[ExistingExpense]]:
+    """Scan local_inbox_dir for Fubon PDFs with SHA-256 deduplication and zero-LLM unknown rejection."""
+    had_partial_failure = False
+    had_stmt_insert = False
+
+    if not owner_cfg.local_inbox_dir:
+        return had_partial_failure, had_stmt_insert, existing
+
+    inbox_dir = Path(owner_cfg.local_inbox_dir).expanduser()
+    if not inbox_dir.exists() or not inbox_dir.is_dir():
+        if scoped_source:
+            had_partial_failure = True
+            health["failures"].append({
+                "owner": owner_cfg.owner,
+                "parser_id": "fubon_cc_local",
+                "error": "local_inbox_dir does not exist",
+            })
+        return had_partial_failure, had_stmt_insert, existing
+
+    if scoped_source:
+        pdf_paths = [inbox_dir / str(scoped_source["external_id"])]
+    else:
+        pdf_paths = sorted(
+            (p for p in inbox_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+            key=lambda p: p.name,
+        )
+
+    if not pdf_paths:
+        return had_partial_failure, had_stmt_insert, existing
+
+    processed_hashes = repo.get_processed_content_hashes(owner_cfg.owner)
+
+    for pdf_path in pdf_paths:
+        filename = pdf_path.name
+        if not scoped_source:
+            prev_status = processed_map.get(("local_folder", filename, 0))
+            if prev_status in SKIP_DONE_STATUSES:
+                continue
+            if prev_status in RETRYABLE_FAILED_STATUSES and not args.reprocess_failed:
+                continue
+
+        src_base: dict[str, Any] = {
+            "channel": "local_folder",
+            "owner": owner_cfg.owner,
+            "external_id": filename,
+            "attachment_index": 0,
+            "content_hash": None,
+            "parser_id": "fubon_cc_local",
+            "source_date": None,
+            "subject_or_filename": filename[:160],
+        }
+
+        try:
+            if not pdf_path.is_file():
+                raise FileNotFoundError(f"Local PDF not found: {filename}")
+
+            pdf_bytes = pdf_path.read_bytes()
+            content_hash = hashlib.sha256(pdf_bytes).hexdigest()
+            src_base["content_hash"] = content_hash
+            src_base["source_date"] = datetime.fromtimestamp(pdf_path.stat().st_mtime, tz=timezone.utc).isoformat()
+
+            if not scoped_source and content_hash in processed_hashes and processed_hashes[content_hash] != filename:
+                if not args.dry_run:
+                    repo.ingest_source_batch({**src_base, "status": "skipped_duplicate"}, [], [])
+                continue
+
+            kc_key = owner_cfg.keychain_keys.get("id_upper")
+            if not kc_key:
+                raise KeychainNotFoundError(f"No keychain key mapping for {owner_cfg.owner}.id_upper")
+            pwd = get_secret(kc_key)
+            pdf_text = extract_pdf_text_in_memory(pdf_bytes, password=pwd)
+
+            if not is_fubon_cc_pdf_text(pdf_text):
+                had_partial_failure = True
+                err_msg = "Unknown local PDF format (never sent to LLM)"
+                health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": err_msg})
+                if not args.dry_run:
+                    repo.ingest_source_batch({**src_base, "status": "failed", "error_message": err_msg}, [], [])
+                continue
+
+            parsed = parse_fubon_cc_stmt_text(pdf_text, owner=owner_cfg.owner)  # type: ignore[arg-type]
+            status_out, partial, stmt_ins, existing = _ingest_parsed_result(
+                parsed=parsed,
+                src_base=src_base,
+                period_or_ext=parsed.statement_period or filename,
+                label=filename,
+                owner_cfg=owner_cfg,
+                accounts=accounts,
+                rules=rules,
+                repo=repo,
+                existing=existing,
+                categories=categories,
+                goals=goals,
+                recent_reviewed=recent_reviewed,
+                use_llm=use_llm,
+                gemini_key=gemini_key,
+                dry_run=args.dry_run,
+                allow_checksum_mismatch=args.allow_checksum_mismatch,
+                health=health,
+            )
+            if partial:
+                had_partial_failure = True
+            if stmt_ins:
+                had_stmt_insert = True
+            if status_out in ("processed", "skipped_transfer"):
+                processed_hashes[content_hash] = filename
+
+        except KeychainLockedError:
+            health["keychain_locked"] = True
+            had_partial_failure = True
+            break
+        except (KeychainNotFoundError, InvalidPdfPasswordError) as exc:
+            had_partial_failure = True
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": str(exc)})
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": "needs_password", "error_message": str(exc)[:200]}, [], [])
+                notify_macos("Finance Ingest 需補密碼", f"{owner_cfg.owner} fubon_cc_local 解密失敗")
+        except Exception as exc:
+            had_partial_failure = True
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": str(exc)})
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": "failed", "error_message": str(exc)[:200]}, [], [])
+
+    return had_partial_failure, had_stmt_insert, existing
+
+
+def _run_recurring_for_owner(
+    *,
+    owner_cfg: OwnerConfig,
+    args: argparse.Namespace,
+    scoped_source: dict[str, Any] | None,
+    processed_map: dict[tuple[str, str, int], str],
+    accounts: AccountsConfig,
+    rules: RulesConfig,
+    repo: SupabaseRepo,
+    existing: list[ExistingExpense],
+    categories: list[dict[str, Any]],
+    goals: list[dict[str, Any]],
+    recent_reviewed: list[dict[str, Any]],
+    use_llm: bool,
+    gemini_key: str | None,
+    health: dict[str, Any],
+) -> tuple[bool, list[ExistingExpense]]:
+    """Evaluate recurring rules (e.g., ctbc_mortgage) for an owner."""
+    had_partial_failure = False
+    candidate_results: list[tuple[StatementResult, str]] = []
+
+    if scoped_source:
+        ext_id = str(scoped_source["external_id"])
+        rule_id = ext_id.split(":", 1)[0] if ":" in ext_id else "recurring"
+        try:
+            if ":" not in ext_id:
+                raise ValueError(f"Invalid recurring external_id: {ext_id}")
+            rule_id, yyyy_mm = ext_id.split(":", 1)
+            if not re.fullmatch(r"\d{4}-\d{2}", yyyy_mm):
+                raise ValueError(f"Invalid recurring period in external_id: {ext_id}")
+            y, m = int(yyyy_mm[:4]), int(yyyy_mm[5:7])
+            if not (1 <= m <= 12):
+                raise ValueError(f"Invalid recurring month in external_id: {ext_id}")
+            matching_rules = [r for r in rules.recurring_rules if r.id == rule_id and r.owner == owner_cfg.owner]
+            if not matching_rules:
+                raise ValueError(f"Recurring rule '{rule_id}' not found for {owner_cfg.owner}")
+            month_end = date(y, m, calendar.monthrange(y, m)[1])
+            for rule in matching_rules:
+                for parsed in generate_recurring_mortgage_transactions(rule, as_of_date=month_end):
+                    if parsed.statement_period == yyyy_mm:
+                        candidate_results.append((parsed, rule.store_name))
+        except Exception as exc:
+            had_partial_failure = True
+            err_msg = str(exc)[:200]
+            health["failures"].append({
+                "owner": owner_cfg.owner,
+                "parser_id": rule_id or "recurring",
+                "error": err_msg,
+            })
+            if not args.dry_run:
+                repo.ingest_source_batch(
+                    {
+                        "channel": "recurring",
+                        "owner": owner_cfg.owner,
+                        "external_id": ext_id,
+                        "attachment_index": 0,
+                        "content_hash": None,
+                        "parser_id": rule_id or "recurring",
+                        "source_date": None,
+                        "subject_or_filename": ext_id[:160],
+                        "status": "failed",
+                        "error_message": err_msg,
+                    },
+                    [],
+                    [],
+                )
+            return had_partial_failure, existing
+    else:
+        as_of = _today()
+        since_ym_override = args.since[:7] if args.since else None
+        for rule in rules.recurring_rules:
+            if rule.owner != owner_cfg.owner or not rule.enabled or rule.amount <= 0:
+                continue
+            since_month = max(rule.start_month, since_ym_override) if since_ym_override else rule.start_month
+            for parsed in generate_recurring_mortgage_transactions(rule, as_of_date=as_of):
+                ym = parsed.statement_period or ""
+                if ym < since_month:
+                    continue
+                candidate_results.append((parsed, rule.store_name))
+
+    for parsed, store_label in candidate_results:
+        yyyy_mm = parsed.statement_period or ""
+        ext_id = f"{parsed.parser_id}:{yyyy_mm}"
+        if not scoped_source:
+            prev_status = processed_map.get(("recurring", ext_id, 0))
+            if prev_status in SKIP_DONE_STATUSES:
+                continue
+            if prev_status in RETRYABLE_FAILED_STATUSES and not args.reprocess_failed:
+                continue
+
+        tx_date = parsed.transactions[0].date if parsed.transactions else f"{yyyy_mm}-01"
+        src_base: dict[str, Any] = {
+            "channel": "recurring",
+            "owner": owner_cfg.owner,
+            "external_id": ext_id,
+            "attachment_index": 0,
+            "content_hash": None,
+            "parser_id": parsed.parser_id,
+            "source_date": f"{tx_date}T00:00:00+00:00",
+            "subject_or_filename": f"{store_label} ({yyyy_mm})"[:160],
+        }
+        try:
+            _, partial, _, existing = _ingest_parsed_result(
+                parsed=parsed,
+                src_base=src_base,
+                period_or_ext=yyyy_mm,
+                label=f"{store_label} {yyyy_mm}",
+                owner_cfg=owner_cfg,
+                accounts=accounts,
+                rules=rules,
+                repo=repo,
+                existing=existing,
+                categories=categories,
+                goals=goals,
+                recent_reviewed=recent_reviewed,
+                use_llm=use_llm,
+                gemini_key=gemini_key,
+                dry_run=args.dry_run,
+                allow_checksum_mismatch=args.allow_checksum_mismatch,
+                health=health,
+            )
+            if partial:
+                had_partial_failure = True
+        except Exception as exc:
+            had_partial_failure = True
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": parsed.parser_id, "error": str(exc)})
+            if not args.dry_run:
+                repo.ingest_source_batch({**src_base, "status": "failed", "error_message": str(exc)[:200]}, [], [])
+
+    return had_partial_failure, existing
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -228,6 +891,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "expenses_reconciled": 0,
         "failures": [],
     }
+    had_auth_error = False
     had_partial_failure = False
     had_stmt_insert = False
 
@@ -261,249 +925,171 @@ def cmd_run(args: argparse.Namespace) -> int:
             except (KeychainNotFoundError, KeychainLockedError):
                 gemini_key = None
 
+        channel_arg = getattr(args, "channel", "all")
+
         for owner_cfg in owners:
-            owner_key = owner_cfg.owner.lower()
-            client = GwsGmailClient(owner_cfg.gws_config_dir)
-            try:
-                client.probe_profile()
-                health["gws_auth_ok"][owner_key] = True
-            except GwsAuthError as exc:
-                health["gws_auth_ok"][owner_key] = False
-                health["failures"].append({"owner": owner_cfg.owner, "error": str(exc)})
-                had_partial_failure = True
-                if not args.dry_run:
-                    notify_macos("Finance Ingest Auth Error", f"{owner_cfg.owner} Gmail 授權失效，請重跑 gws auth login")
-                continue
-
             processed_map = repo.get_processed_source_keys(owner_cfg.owner)
-            if scoped_source:
-                mids = [str(scoped_source["external_id"])]
-            else:
-                since_iso = args.since or repo.get_dynamic_since_date("gmail", owner_cfg.owner, args.lookback_days)
-                since_slash = since_iso.replace("-", "/")
-                mids = client.list_message_ids(GMAIL_CANDIDATE_QUERY_TEMPLATE.format(since_slash=since_slash), max_results=200)
-
-            candidates: list[dict[str, Any]] = []
-            for mid in mids:
-                if not scoped_source:
-                    prev_status = processed_map.get(("gmail", mid, 0))
-                    if prev_status in ("processed", "skipped_excluded", "skipped_transfer", "notified_reminder"):
-                        continue
-                    if prev_status in ("failed", "needs_password", "checksum_mismatch") and not args.reprocess_failed:
-                        continue
-                md = client.get_metadata(mid)
-                parser_id = route_gmail_message(md.sender, md.subject, [])
-                if parser_id == "unknown":
-                    continue
-                src_dt = datetime.fromtimestamp(md.internal_date_ms / 1000.0, tz=timezone.utc).isoformat() if md.internal_date_ms else None
-                candidates.append({
-                    "mid": mid,
-                    "parser_id": parser_id,
-                    "source_type": PARSER_SOURCE_TYPE.get(parser_id, "other"),
-                    "source_date": src_dt or "",
-                    "subject": md.subject,
-                })
-
-            ordered = sort_sources_for_processing(candidates)
             existing = repo.get_existing_expenses(since_date="2025-01-01")
 
-            for item in ordered:
-                mid = item["mid"]
-                parser_id = item["parser_id"]
-                src_base = {
-                    "channel": "gmail",
-                    "owner": owner_cfg.owner,
-                    "external_id": mid,
-                    "attachment_index": 0,
-                    "content_hash": None,
-                    "parser_id": parser_id,
-                    "source_date": item["source_date"] or None,
-                    "subject_or_filename": item["subject"][:160],
-                }
+            if scoped_source:
+                scoped_channel = str(scoped_source.get("channel") or "gmail")
+                run_gmail = scoped_channel == "gmail"
+                run_local = scoped_channel == "local_folder"
+                run_recurring = scoped_channel == "recurring"
+            else:
+                run_gmail = channel_arg in ("all", "gmail")
+                run_local = channel_arg in ("all", "local_folder")
+                run_recurring = channel_arg in ("all", "recurring")
 
-                if parser_id in ("excluded_list", "notified_reminder"):
-                    status = "skipped_excluded" if parser_id == "excluded_list" else "notified_reminder"
-                    if not args.dry_run:
-                        repo.ingest_source_batch({**src_base, "status": status}, [], [])
-                        if status == "notified_reminder":
-                            notify_macos("Finance Ingest 帳單提醒", f"{owner_cfg.owner}: {item['subject'][:60]}")
-                    continue
-
-                if parser_id not in PHASE1_PARSERS:
-                    continue
-
-                try:
-                    html_body, attachments = client.get_full_message(mid)
-                    att_bytes: bytes | None = None
-                    if parser_id == "mof_einvoice":
-                        target_att = next((a for a in attachments if a.filename.lower().endswith((".csv", ".txt"))), attachments[0] if attachments else None)
-                        if target_att:
-                            att_bytes = client.download_attachment(mid, target_att.attachment_id)
-                    elif parser_id in PARSER_PASSWORD_ROLE:
-                        target_att = next((a for a in attachments if a.filename.lower().endswith(".pdf") and "paymentslip" not in a.filename.lower()), None)
-                        if target_att:
-                            att_bytes = client.download_attachment(mid, target_att.attachment_id)
-
-                    if att_bytes:
-                        src_base["content_hash"] = hashlib.sha256(att_bytes).hexdigest()
-
-                    parsed = _parse_gmail_item(
-                        parser_id=parser_id,
-                        owner_cfg=owner_cfg,
-                        html_body=html_body,
-                        attachment_bytes=att_bytes,
-                    )
-
-                    if parsed.checksum_ok is False and not args.allow_checksum_mismatch:
-                        had_partial_failure = True
-                        health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": "checksum_mismatch"})
-                        if not args.dry_run:
-                            repo.ingest_source_batch(
-                                {
-                                    **src_base,
-                                    "status": "checksum_mismatch",
-                                    "parsed_count": len(parsed.transactions),
-                                    "checksum_ok": False,
-                                    "checksum_details": [c.to_dict() for c in parsed.checksums],
-                                    "error_message": "Statement total checksum mismatch",
-                                },
-                                [],
-                                [],
-                            )
-                            notify_macos("Finance Ingest Checksum 異常", f"{owner_cfg.owner} {parser_id} 帳單總額驗算不符")
-                        continue
-
-                    kept, skipped = filter_non_expenses(parsed.transactions, accounts)
-                    if not kept and skipped:
-                        if not args.dry_run:
-                            repo.ingest_source_batch(
-                                {
-                                    **src_base,
-                                    "status": "skipped_transfer",
-                                    "parsed_count": len(parsed.transactions),
-                                    "checksum_ok": parsed.checksum_ok,
-                                    "checksum_details": [c.to_dict() for c in parsed.checksums],
-                                },
-                                [],
-                                [],
-                            )
-                        continue
-
-                    plan = reconcile_source(
-                        parser_id=parser_id,
-                        owner=owner_cfg.owner,
-                        period_or_ext=parsed.statement_period or mid,
-                        transactions=kept,
-                        existing_expenses=existing,
-                        rules=rules,
-                    )
-                    classified_inserts = classify_transactions(
-                        plan.inserts,
-                        rules=rules,
-                        categories=categories,
-                        goals=goals,
-                        recent_reviewed=recent_reviewed,
-                        use_llm=use_llm,
-                        gemini_api_key=gemini_key,
-                    )
-
-                    # Re-classify unreviewed expenses enriched with e-invoice line items
-                    existing_by_id = {e.id: e for e in existing}
-                    enriched_reconciles = list(plan.reconciles)
-                    reclass_targets: list[tuple[int, dict[str, Any]]] = []
-                    for r_idx, rec_item in enumerate(enriched_reconciles):
-                        patch_items = (rec_item.get("metadata_patch") or {}).get("items") or []
-                        target_exp = existing_by_id.get(str(rec_item.get("target_expense_id") or ""))
-                        if patch_items and target_exp and not target_exp.is_reviewed:
-                            reclass_targets.append((r_idx, {
-                                "date": target_exp.date,
-                                "store_name": target_exp.store_name,
-                                "amount": float(target_exp.amount),
-                                "currency": "TWD",
-                                "paid_by": target_exp.paid_by,
-                                "metadata": {**target_exp.metadata, "items": patch_items},
-                            }))
-                    if reclass_targets:
-                        reclassified = classify_transactions(
-                            [t for _, t in reclass_targets],
-                            rules=rules,
-                            categories=categories,
-                            goals=goals,
-                            recent_reviewed=recent_reviewed,
-                            use_llm=use_llm,
-                            gemini_api_key=gemini_key,
-                        )
-                        for (r_idx, _), new_cls in zip(reclass_targets, reclassified):
-                            if new_cls.get("category_id"):
-                                enriched_reconciles[r_idx] = {
-                                    **enriched_reconciles[r_idx],
-                                    "suggested_category_id": new_cls["category_id"],
-                                }
-
-                    if args.dry_run:
-                        print(
-                            f"[DRY-RUN] {owner_cfg.owner} {parser_id} ({item['subject'][:35]}): "
-                            f"parsed={len(parsed.transactions)}, kept={len(kept)}, skipped_xfer={len(skipped)}, "
-                            f"inserts={len(classified_inserts)}, reconciles={len(enriched_reconciles)}, checksum_ok={parsed.checksum_ok}"
-                        )
-                    else:
-                        res = repo.ingest_source_batch(
-                            {
-                                **src_base,
-                                "status": "processed",
-                                "parsed_count": len(parsed.transactions),
-                                "checksum_ok": parsed.checksum_ok,
-                                "checksum_details": [c.to_dict() for c in parsed.checksums],
-                            },
-                            classified_inserts,
-                            enriched_reconciles,
-                        )
-                        ins = int(res.get("inserted") or 0)
-                        rec = int(res.get("reconciled") or 0)
-                        health["sources_processed"] += 1
-                        health["expenses_inserted"] += ins
-                        health["expenses_reconciled"] += rec
-                        if parser_id.endswith("_stmt") and ins > 0:
-                            had_stmt_insert = True
-                        # Refresh in-memory existing snapshot for subsequent sources in same run
-                        existing = repo.get_existing_expenses(since_date="2025-01-01")
-
-                except KeychainLockedError:
-                    # Transient: do NOT persist needs_password so next unlocked run retries automatically
-                    health["keychain_locked"] = True
+            if run_gmail:
+                auth_err, partial, stmt_ins, existing = _run_gmail_for_owner(
+                    owner_cfg=owner_cfg,
+                    args=args,
+                    scoped_source=scoped_source,
+                    processed_map=processed_map,
+                    accounts=accounts,
+                    rules=rules,
+                    repo=repo,
+                    existing=existing,
+                    categories=categories,
+                    goals=goals,
+                    recent_reviewed=recent_reviewed,
+                    use_llm=use_llm,
+                    gemini_key=gemini_key,
+                    health=health,
+                )
+                if auth_err:
+                    had_auth_error = True
+                if partial:
                     had_partial_failure = True
-                    break
-                except (KeychainNotFoundError, InvalidPdfPasswordError) as exc:
+                if stmt_ins:
+                    had_stmt_insert = True
+
+            if run_local:
+                partial, stmt_ins, existing = _run_local_folder_for_owner(
+                    owner_cfg=owner_cfg,
+                    args=args,
+                    scoped_source=scoped_source,
+                    processed_map=processed_map,
+                    accounts=accounts,
+                    rules=rules,
+                    repo=repo,
+                    existing=existing,
+                    categories=categories,
+                    goals=goals,
+                    recent_reviewed=recent_reviewed,
+                    use_llm=use_llm,
+                    gemini_key=gemini_key,
+                    health=health,
+                )
+                if partial:
                     had_partial_failure = True
-                    health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": str(exc)})
-                    if not args.dry_run:
-                        repo.ingest_source_batch({**src_base, "status": "needs_password", "error_message": str(exc)[:200]}, [], [])
-                        notify_macos("Finance Ingest 需補密碼", f"{owner_cfg.owner} {parser_id} 解密失敗")
-                except Exception as exc:
+                if stmt_ins:
+                    had_stmt_insert = True
+
+            if run_recurring:
+                partial, existing = _run_recurring_for_owner(
+                    owner_cfg=owner_cfg,
+                    args=args,
+                    scoped_source=scoped_source,
+                    processed_map=processed_map,
+                    accounts=accounts,
+                    rules=rules,
+                    repo=repo,
+                    existing=existing,
+                    categories=categories,
+                    goals=goals,
+                    recent_reviewed=recent_reviewed,
+                    use_llm=use_llm,
+                    gemini_key=gemini_key,
+                    health=health,
+                )
+                if partial:
                     had_partial_failure = True
-                    health["failures"].append({"owner": owner_cfg.owner, "parser_id": parser_id, "error": str(exc)})
-                    if not args.dry_run:
-                        repo.ingest_source_batch({**src_base, "status": "failed", "error_message": str(exc)[:200]}, [], [])
+
+        if had_auth_error and health["sources_processed"] == 0:
+            health["status"] = "auth_error"
+            exit_code = 1
+        elif had_partial_failure or health["keychain_locked"]:
+            health["status"] = "partial_failure"
+            exit_code = 1
+        else:
+            health["status"] = "ok"
+            exit_code = 0
 
         if not args.dry_run:
-            health["status"] = "partial_failure" if had_partial_failure else "ok"
             write_health(health)
             if had_stmt_insert and health["expenses_inserted"] > 0:
                 notify_macos("Finance Ingest 入帳完成", f"已匯入 {health['expenses_inserted']} 筆新消費至待確認清單")
 
-        return 1 if had_partial_failure else 0
+        return exit_code
+    except Exception as exc:
+        health["status"] = "fatal"
+        health["failures"].append({"error": str(exc)[:200]})
+        if not args.dry_run:
+            write_health(health)
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 2
     finally:
         if repo:
             repo.close()
         lock_ctx.__exit__(None, None, None)
 
 
+def _count_local_inbox_pending(accounts: AccountsConfig, repo: SupabaseRepo) -> dict[str, int]:
+    pending: dict[str, int] = {}
+    for owner_name, owner_cfg in accounts.owners.items():
+        if not owner_cfg.local_inbox_dir:
+            pending[owner_name] = 0
+            continue
+        inbox_dir = Path(owner_cfg.local_inbox_dir).expanduser()
+        if not inbox_dir.exists() or not inbox_dir.is_dir():
+            pending[owner_name] = 0
+            continue
+        processed_map = repo.get_processed_source_keys(owner_name)
+        count = 0
+        for p in inbox_dir.iterdir():
+            if p.is_file() and p.suffix.lower() == ".pdf":
+                st = processed_map.get(("local_folder", p.name, 0))
+                if st not in SKIP_DONE_STATUSES:
+                    count += 1
+        pending[owner_name] = count
+    return pending
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    _load_configs()
+    accounts, _ = _load_configs()
     repo = _make_repo(args.schema)
     try:
-        rows = repo.get_recent_sources(limit=30)
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        health_data = read_health()
+        summary = repo.get_status_summary(days=30)
+        pending_local = _count_local_inbox_pending(accounts, repo)
+        payload = {
+            "schema": args.schema,
+            "health": health_data,
+            **summary,
+            "local_inbox_pending": pending_local,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"=== Finance Ingest Status ({args.schema}) ===")
+            if health_data:
+                print(
+                    f"Health: status={health_data.get('status')} last_run_at={health_data.get('last_run_at')} "
+                    f"keychain_locked={health_data.get('keychain_locked')}"
+                )
+            else:
+                print("Health: no health.json recorded yet")
+            print(f"30-day counts ({summary['total_sources']} sources): {json.dumps(summary['counts_by_status'], ensure_ascii=False)}")
+            print(f"Watermarks: {json.dumps(summary['watermarks'], ensure_ascii=False)}")
+            print(f"Local inbox pending PDFs: {json.dumps(pending_local, ensure_ascii=False)}")
+            if summary["anomalies"]:
+                print("Anomalies (sanitized):")
+                for a in summary["anomalies"]:
+                    print(f"  - [{a['status']}] {a['owner']} {a['channel']}/{a['parser_id']} ({a['id']})")
+            else:
+                print("Anomalies: none")
     finally:
         repo.close()
     return 0
@@ -536,6 +1122,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Fetch, parse, reconcile, classify, and upsert transactions")
     p_run.add_argument("--schema", choices=["dev", "public"], default="dev")
     p_run.add_argument("--owner", choices=["all", "kigo", "py"], default="all")
+    p_run.add_argument("--channel", choices=["all", "gmail", "local_folder", "recurring"], default="all")
     p_run.add_argument("--since", type=str, default=None, help="ISO YYYY-MM-DD override")
     p_run.add_argument("--lookback-days", type=int, default=14)
     p_run.add_argument("--dry-run", action="store_true")
@@ -545,8 +1132,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--allow-checksum-mismatch", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
-    p_st = sub.add_parser("status", help="Show recent ingestion_sources status")
+    p_st = sub.add_parser("status", help="Show health, 30-day counts, watermarks, and sanitized anomalies")
     p_st.add_argument("--schema", choices=["dev", "public"], default="dev")
+    p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 
     p_rep = sub.add_parser("replay", help="Roll back unreviewed rows for a source and mark for reprocess")
