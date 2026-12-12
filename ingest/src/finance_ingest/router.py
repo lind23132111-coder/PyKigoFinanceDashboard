@@ -21,12 +21,15 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
         "water.gov.tw",
         "inedm.ctbcbank.com",
         "dfm.taipeifubon.com.tw",
+        "tssco.com.tw",
+        "mhu.taipeifubon.com.tw",
     )
     if any(dom in s_from for dom in excluded_domains):
         return "excluded_list"
 
     excluded_subject_patterns = (
-        r"登入成功通知",
+        r"登入成功",
+        r"成功登入",
         r"反詐騙推播",
         r"繳款入帳通知",
         r"繳款提醒",
@@ -40,8 +43,8 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
     if any(re.search(pat, subj) for pat in excluded_subject_patterns):
         return "excluded_list"
 
-    # SinoPac daily PDF summary intentionally excluded (redundant with instant HTML + monthly PDF)
-    if "spendservice@sinopac.com" in s_from:
+    # SinoPac daily PDF summary & card-batch payment receipts intentionally excluded
+    if "spendservice@sinopac.com" in s_from or "cardbatchemail@sinopac.com" in s_from:
         return "excluded_list"
 
     # 2. MOF E-Invoice monthly aggregation
@@ -57,7 +60,11 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
         if "電子綜合對帳單" in subj:
             return "sinopac_bank_stmt"
     if "mma@sinopac.com" in s_from and "DAWHO交易即時訊息通知" in subj:
+        if "信用卡交易" in subj:
+            return "excluded_list"
         return "sinopac_dawho_tx"
+    if "service@sinopac.com" in s_from and "代扣繳服務扣款結果通知" in subj:
+        return "sinopac_autodebit"
 
     # 4. HSBC (滙豐)
     if "noreply@messaging.hsbc.com.tw" in s_from:
@@ -69,6 +76,8 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
 
     # 5. Taishin (台新)
     if "webmaster@bhurecv.taishinbank.com.tw" in s_from:
+        if "台新信用卡行動帳單" in subj:
+            return "excluded_list"
         if "台新信用卡電子帳單" in subj:
             return "taishin_cc_stmt"
         if "台新銀行綜合對帳單" in subj:
@@ -86,10 +95,18 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
     # 7. Phase 2 banks (routed cleanly so audit/runner recognizes them)
     if "eservicetw@dbs.com" in s_from and "信用卡電子對帳單" in subj:
         return "dbs_cc_stmt"
-    if "service@pxbillrc01.cathaybk.com.tw" in s_from and "信用卡" in subj and "電子帳單" in subj:
-        return "cathay_cc_stmt"
+    if "service@pxbillrc01.cathaybk.com.tw" in s_from:
+        if re.search(r"國泰世華.*綜合對帳單", subj):
+            return "notified_reminder"
+        if "信用卡" in subj and "電子帳單" in subj:
+            return "cathay_cc_stmt"
     if "services@cpmail.landbank.com.tw" in s_from and "數位存款帳戶交易明細" in subj:
         return "landbank_bank_stmt"
+    if "bank.csc@inib.ctbcbank.com" in s_from:
+        if re.search(r"(火險|地震險)", subj):
+            return "ctbc_mortgage"
+        if re.search(r"(房貸撥款|房貸利率|貸款利率|利率調整|貸款權益)", subj):
+            return "notified_reminder"
 
     # 8. No-attachment bill reminders (Fubon web-captcha bill)
     if "rs@cf.taipeifubon.com.tw" in s_from and "信用卡帳單" in subj and not has_pdf:

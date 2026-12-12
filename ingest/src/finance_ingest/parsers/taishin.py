@@ -1,4 +1,4 @@
-"""Taishin Bank (台新銀行) credit card monthly statement PDF text parser."""
+"""Taishin Bank (台新銀行) monthly statement PDF text parsers (credit card & bank)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,10 @@ from finance_ingest.parsers.base import (
     AccountChecksum,
     ParsedTransaction,
     StatementResult,
+    log_layout_mismatch,
     make_checksum,
     parse_decimal_amount,
+    parse_multi_subaccount_bank_stmt_text,
     parse_roc_or_ad_date,
 )
 
@@ -25,13 +27,16 @@ def parse_taishin_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
     period = f"{int(m_p.group(1)):04d}-{int(m_p.group(2)):02d}" if m_p else None
 
     expected_total: Decimal | None = None
-    m_tot = re.search(r"(?:本期新增消費|本期新增款項|本期消費總計)[^\d\-]*(-?[\d,]+(?:\.\d+)?)", text)
+    m_tot = re.search(
+        r"(?:本期新增消費|本期新增款項|本期消費總計)[^\d\-\(\n]*(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))",
+        text,
+    )
     if m_tot:
         expected_total = parse_decimal_amount(m_tot.group(1))
 
     txs: list[ParsedTransaction] = []
     line_re = re.compile(
-        r"^\s*(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+?)\s+(-?[\d,]+(?:\.\d+)?)\s*$"
+        r"^\s*(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+?)\s+(?:(?:NT\$|TWD)\s*)?(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s*$"
     )
     in_unbilled = False
     for line in text.splitlines():
@@ -71,10 +76,24 @@ def parse_taishin_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
         computed = sum((t.amount for t in txs), Decimal("0"))
         checksums.append(make_checksum("台新信用卡本期新增", "TWD", expected_total, computed))
 
+    if not txs or not checksums:
+        log_layout_mismatch("taishin_cc_stmt", text, len(txs), len(checksums))
+
     return StatementResult(
         parser_id="taishin_cc_stmt",
         owner=owner,
         statement_period=period,
         transactions=txs,
         checksums=checksums,
+    )
+
+
+def parse_taishin_bank_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
+    """Parse decrypted Taishin consolidated bank statement PDF text (single/multi subaccounts)."""
+    return parse_multi_subaccount_bank_stmt_text(
+        text,
+        parser_id="taishin_bank_stmt",
+        owner=owner,
+        bank="台新銀行",
+        default_label="台新台幣活存餘額",
     )

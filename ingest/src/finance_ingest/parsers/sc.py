@@ -11,9 +11,11 @@ from finance_ingest.parsers.base import (
     AccountChecksum,
     ParsedTransaction,
     StatementResult,
+    log_layout_mismatch,
     make_checksum,
     parse_decimal_amount,
     parse_roc_or_ad_date,
+    parse_standard_cc_stmt_text,
 )
 
 
@@ -37,8 +39,11 @@ def parse_sc_transfer_tx_html(html: str, *, owner: Literal["Kigo", "PY"]) -> Sta
     if date_raw and amt_raw:
         m_date = re.search(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2})", date_raw)
         if m_date:
-            iso_date = parse_roc_or_ad_date(m_date.group(1))
-            amount = parse_decimal_amount(amt_raw)
+            try:
+                iso_date = parse_roc_or_ad_date(m_date.group(1))
+                amount = parse_decimal_amount(amt_raw)
+            except ValueError:
+                return StatementResult(parser_id="sc_transfer_tx", owner=owner, statement_period=None, transactions=[])
             period = iso_date[:7]
             bank_code = kv.get("台幣轉入銀行") or kv.get("轉入銀行") or ""
             in_acc = kv.get("台幣轉入帳號") or ""
@@ -124,10 +129,24 @@ def parse_sc_bank_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> State
         computed_close = open_bal - total_out + total_in
         checksums.append(make_checksum("渣打台幣活存餘額", "TWD", close_bal, computed_close))
 
+    if not outflows or not checksums:
+        log_layout_mismatch("sc_bank_stmt", text, len(outflows), len(checksums))
+
     return StatementResult(
         parser_id="sc_bank_stmt",
         owner=owner,
         statement_period=period,
         transactions=outflows,
         checksums=checksums,
+    )
+
+
+def parse_sc_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
+    """Parse decrypted Standard Chartered credit card monthly statement PDF text."""
+    return parse_standard_cc_stmt_text(
+        text,
+        parser_id="sc_cc_stmt",
+        owner=owner,
+        bank="渣打銀行",
+        checksum_label="渣打信用卡本期新增",
     )
