@@ -602,6 +602,35 @@ class TestKeychainAndCliGuards:
             fake_client.get_metadata.assert_called_once_with("msg-only-1")
             fake_repo.ingest_source_batch.assert_not_called()
 
+    def test_derive_bank_passwords_and_setup_keychain_auto_derivation(self):
+        # Synthetic example matching HSBC's own cover-email example (1970-01-31, A123456789)
+        pwds = cli.derive_bank_passwords("a123456789", "1970-01-31")
+        assert pwds == {
+            "id_upper": "A123456789",
+            "taishin_cc": "890131",
+            "dbs_cc": "67890131",
+            "hsbc_stmt": "310170A12345",
+        }
+        with pytest.raises(ValueError):
+            cli.derive_bank_passwords("INVALID", "19700131")
+        with pytest.raises(ValueError):
+            cli.derive_bank_passwords("A123456789", "19700230")
+
+        saved: dict[str, str] = {}
+        with (
+            patch("finance_ingest.cli.load_dotenv"),
+            patch("finance_ingest.cli.set_secret", side_effect=lambda k, v: saved.__setitem__(k, v)),
+            patch("finance_ingest.cli.getpass.getpass", side_effect=["A123456789", "19700131"]),
+        ):
+            rc = cli.main(["setup-keychain", "--owner", "kigo"])
+            assert rc == 0
+            assert saved == {
+                "kigo_id_upper": "A123456789",
+                "kigo_taishin_cc": "890131",
+                "kigo_dbs_cc": "67890131",
+                "kigo_hsbc_stmt": "310170A12345",
+            }
+
 
 class TestRecurringReconcilerAndClassifier:
     def test_reconciler_recurring_case5_uses_recurring_fingerprint_and_skips_weak_dup(self):

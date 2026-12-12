@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -185,19 +186,87 @@ def _make_repo(schema: str) -> SupabaseRepo:
     return SupabaseRepo(url=url, service_role_key=key, schema=schema)
 
 
+def derive_bank_passwords(national_id: str, birthday_yyyymmdd: str) -> dict[str, str]:
+    """Derive Taiwan bank PDF statement passwords from National ID + YYYYMMDD birthday.
+
+    Verified from real bank statement cover emails:
+      - id_upper   : National ID uppercase (SinoPac CC/Bank, Taishin Bank, SC CC/Bank, Cathay CC, Landbank)
+      - taishin_cc : ID last 2 digits + MMDD
+      - dbs_cc     : ID last 4 digits + MMDD
+      - hsbc_stmt  : DDMMYY + ID first 6 chars (uppercase letter + 5 digits)
+    """
+    nid = national_id.strip().upper()
+    bday = re.sub(r"\D+", "", birthday_yyyymmdd.strip())
+    if not re.fullmatch(r"[A-Z][0-9]{9}", nid):
+        raise ValueError("Invalid Taiwan National ID format (expected 1 uppercase letter + 9 digits)")
+    if not re.fullmatch(r"\d{8}", bday):
+        raise ValueError("Invalid birthday format (expected YYYYMMDD)")
+    # Validate calendar date
+    date(int(bday[:4]), int(bday[4:6]), int(bday[6:8]))
+    mmdd = bday[4:8]
+    ddmmyy = bday[6:8] + bday[4:6] + bday[2:4]
+    return {
+        "id_upper": nid,
+        "taishin_cc": f"{nid[-2:]}{mmdd}",
+        "dbs_cc": f"{nid[-4:]}{mmdd}",
+        "hsbc_stmt": f"{ddmmyy}{nid[:6]}",
+    }
+
+
 def cmd_setup_keychain(args: argparse.Namespace) -> int:
+    load_dotenv(REPO_ROOT / ".env.local")
     key_map = {
         "system": ["supabase_url", "supabase_service_role_key", "gemini_api_key"],
         "kigo": ["kigo_id_upper", "kigo_taishin_cc", "kigo_dbs_cc", "kigo_hsbc_stmt"],
         "py": ["py_id_upper", "py_taishin_cc", "py_hsbc_stmt"],
     }
-    targets = key_map[args.owner.lower()]
-    print(f"Configuring macOS Keychain keys for '{args.owner}' (leave blank to skip):")
-    for k in targets:
-        val = getpass.getpass(f"  {k}: ").strip()
-        if val:
-            set_secret(k, val)
-            print(f"    saved '{k}' to Keychain.")
+    env_imports = {
+        "supabase_url": "NEXT_PUBLIC_SUPABASE_URL",
+        "supabase_service_role_key": "SUPABASE_SERVICE_ROLE_KEY",
+        "gemini_api_key": "GEMINI_API_KEY",
+    }
+    owner_arg = args.owner.lower()
+    sections = ["system", "kigo", "py"] if owner_arg == "all" else [owner_arg]
+    manual_mode = bool(getattr(args, "manual", False))
+
+    for section in sections:
+        print(f"\nConfiguring macOS Keychain keys for '{section}' (leave blank to skip):")
+        if section == "system" or manual_mode:
+            for k in key_map[section]:
+                env_name = env_imports.get(k)
+                env_val = os.getenv(env_name, "").strip() if env_name else ""
+                if env_val and not manual_mode:
+                    set_secret(k, env_val)
+                    print(f"  {k}: auto-imported from .env.local ({env_name})")
+                    continue
+                val = getpass.getpass(f"  {k}: ").strip()
+                if val:
+                    set_secret(k, val)
+                    print(f"    saved '{k}' to Keychain.")
+        else:
+            nid = getpass.getpass(f"  {section} 身分證字號 (10碼, 隱藏輸入): ").strip()
+            if not nid:
+                print(f"  skipped '{section}'.")
+                continue
+            bday = getpass.getpass(f"  {section} 西元生日 (YYYYMMDD, 隱藏輸入): ").strip()
+            if not bday:
+                print(f"  skipped '{section}' (birthday required to derive bank PDF passwords).")
+                continue
+            try:
+                derived = derive_bank_passwords(nid, bday)
+            except ValueError as exc:
+                print(f"  ERROR for '{section}': {exc}")
+                return 2
+            role_to_key = {
+                "id_upper": f"{section}_id_upper",
+                "taishin_cc": f"{section}_taishin_cc",
+                "dbs_cc": f"{section}_dbs_cc",
+                "hsbc_stmt": f"{section}_hsbc_stmt",
+            }
+            for role, kc_key in role_to_key.items():
+                if kc_key in key_map[section]:
+                    set_secret(kc_key, derived[role])
+                    print(f"    derived & saved '{kc_key}' to Keychain.")
     return 0
 
 
@@ -1111,7 +1180,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     p_kc = sub.add_parser("setup-keychain", help="Store secrets/PDF passwords in macOS Keychain")
-    p_kc.add_argument("--owner", choices=["system", "kigo", "py"], required=True)
+    p_kc.add_argument("--owner", choices=["all", "system", "kigo", "py"], default="all")
+    p_kc.add_argument("--manual", action="store_true", help="Prompt each Keychain key individually instead of deriving from ID+birthday")
     p_kc.set_defaults(func=cmd_setup_keychain)
 
     p_audit = sub.add_parser("audit-gmail", help="Read-only Gmail audit of bank senders and routes")
