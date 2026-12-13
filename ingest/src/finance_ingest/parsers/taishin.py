@@ -18,7 +18,10 @@ from finance_ingest.parsers.base import (
 )
 
 SKIP_TAISHIN_LINE_RE = re.compile(
-    r"(前期未繳|上期應繳|本期已繳|自動扣繳|自動轉帳扣繳|扣繳台新信用卡|繳款入帳|轉帳繳款|未到期分期)"
+    r"(前期未繳|上期應繳|本期已繳|自動扣繳|自動轉帳扣繳|扣繳台新信用卡|繳款入帳|轉帳繳款|數位銀行繳款|ATM繳款|網銀繳款|超商繳款|臨櫃繳款|未到期分期)"
+)
+DATELESS_FEE_RE = re.compile(
+    r"^(延遲繳款違約金|循環信用利息(?:[（(][^）)]*[）)])?|違約金|掛失手續費)\s+(-?[\d,]+(?:\.\d+)?)$"
 )
 INSTALLMENT_RE = re.compile(r"第\s*(\d+\s*/\s*\d+)\s*期")
 CARD_LAST4_RE = re.compile(r"\(卡號末四碼[:：]\s*(\d{4})\)")
@@ -37,6 +40,15 @@ def _extract_taishin_period(text: str) -> str | None:
 def parse_taishin_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
     """Parse decrypted Taishin credit card monthly statement PDF text + verify checksum."""
     period = _extract_taishin_period(text)
+    closing_date: str | None = None
+    m_close = re.search(r"結帳日[^\d]*(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})", text)
+    if m_close:
+        try:
+            closing_date = parse_roc_or_ad_date(m_close.group(1))
+        except ValueError:
+            closing_date = None
+    if not closing_date and period:
+        closing_date = f"{period}-12"
 
     expected_total: Decimal | None = None
     m_tot = re.search(
@@ -88,6 +100,28 @@ def parse_taishin_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
         m_card = CARD_LAST4_RE.search(stripped)
         if m_card:
             current_last4 = m_card.group(1)
+            pending_desc_above = ""
+            continue
+
+        m_fee = DATELESS_FEE_RE.match(stripped)
+        if m_fee and closing_date:
+            try:
+                fee_amt = parse_decimal_amount(m_fee.group(2))
+            except ValueError:
+                fee_amt = Decimal("0")
+            if fee_amt != 0:
+                txs.append(
+                    ParsedTransaction(
+                        date=closing_date,
+                        posting_date=closing_date,
+                        store_name=m_fee.group(1).strip(),
+                        amount=fee_amt,
+                        currency="TWD",
+                        source_type="cc_stmt",
+                        bank="台新銀行",
+                        account_or_card_last4=current_last4,
+                    )
+                )
             pending_desc_above = ""
             continue
 

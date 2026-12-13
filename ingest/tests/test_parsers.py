@@ -806,5 +806,27 @@ def test_sinopac_cc_wrapped_three_line_fx_fee_and_negative_fx_refund():
     assert res.transactions[2].fx_original == {"currency": "JPY", "amount": -500.0}
 
 
+def test_taishin_cc_skips_richart_digital_bank_payment_and_parses_dateless_fees():
+    ts_cc = """
+                                          115年  07月 信用卡電子帳單
+        結帳日 115/07/12
+        +本期新增款項          2,090
+           消費日 入帳起息日消費明細                  新臺幣金額  外幣折算日   消費地  幣別  外幣金額
+          115/07/04 115/07/06 Richart數位銀行繳款 -150,000
+          115/07/07 115/07/07 Richart數位銀行繳款 -60,294
+          延遲繳款違約金 300
+          循環信用利息 682
+          循環信用利息（分期期金） 108
+                      示範卡 (卡號末四碼:1234)
+          115/06/13 115/06/16 示範商店 1,000 TW
+    """
+    res = parse_taishin_cc_stmt_text(ts_cc, owner="Kigo")
+    assert res.checksum_ok is True
+    assert len(res.transactions) == 4
+    assert [t.amount for t in res.transactions] == [Decimal("300"), Decimal("682"), Decimal("108"), Decimal("1000")]
+    assert res.transactions[0].date == "2026-07-12"
+
+
+
 
 

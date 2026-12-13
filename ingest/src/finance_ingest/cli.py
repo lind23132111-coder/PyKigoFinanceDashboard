@@ -592,7 +592,12 @@ def _run_gmail_for_owner(
     else:
         since_iso = args.since or repo.get_dynamic_since_date("gmail", owner_cfg.owner, args.lookback_days)
         since_slash = since_iso.replace("-", "/")
-        mids = client.list_message_ids(GMAIL_CANDIDATE_QUERY_TEMPLATE.format(since_slash=since_slash), max_results=200)
+        query = GMAIL_CANDIDATE_QUERY_TEMPLATE.format(since_slash=since_slash)
+        until_iso = getattr(args, "until", None)
+        if until_iso:
+            query = f"{query} before:{until_iso.replace('-', '/')}"
+        max_res = int(getattr(args, "max_results", 0) or (2000 if args.since else 200))
+        mids = client.list_message_ids(query, max_results=max_res)
 
     candidates: list[dict[str, Any]] = []
     for mid in mids:
@@ -1523,6 +1528,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--owner", choices=["all", "kigo", "py"], default="all")
     p_run.add_argument("--channel", choices=["all", "gmail", "local_folder", "recurring"], default="all")
     p_run.add_argument("--since", type=str, default=None, help="ISO YYYY-MM-DD override")
+    p_run.add_argument("--until", type=str, default=None, help="Optional ISO YYYY-MM-DD exclusive upper bound for historical backfill")
+    p_run.add_argument("--max-results", type=int, default=0, help="Max Gmail messages to list per owner (0 = auto: 2000 with --since, else 200)")
     p_run.add_argument("--lookback-days", type=int, default=14)
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--with-llm", action="store_true")
