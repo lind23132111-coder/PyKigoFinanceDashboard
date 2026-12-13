@@ -6,6 +6,7 @@ import argparse
 import calendar
 from collections import defaultdict
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import getpass
 import hashlib
 import json
@@ -369,6 +370,7 @@ def _ingest_parsed_result(
     dry_run: bool,
     allow_checksum_mismatch: bool,
     health: dict[str, Any],
+    skipped_transfer_refs: dict[tuple[str, str, int], int] | None = None,
 ) -> tuple[str, bool, bool, list[ExistingExpense]]:
     """Run checksum -> transfer filter -> reconcile -> classify -> DB atomic RPC for one parsed source."""
     parser_id = parsed.parser_id
@@ -391,6 +393,39 @@ def _ingest_parsed_result(
         return "checksum_mismatch", True, False, existing
 
     kept, skipped = filter_non_expenses(parsed.transactions, accounts)
+
+    # For SC /Type3 PDF (which lacks CJK counterparty text), suppress rows already filtered via sc_transfer_tx
+    if parser_id == "sc_bank_stmt" and skipped_transfer_refs:
+        still_kept = []
+        for tx in kept:
+            cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
+            key = (tx.bank or "渣打銀行", tx.date, cents)
+            if skipped_transfer_refs.get(key, 0) > 0:
+                skipped_transfer_refs[key] -= 1
+                skipped.append((tx, "matched_skipped_bank_tx"))
+            else:
+                still_kept.append(tx)
+        kept = still_kept
+
+    # Record filtered bank_tx transfers so subsequent sc_bank_stmt can suppress matching own-account debits
+    skipped_ref_entries: list[dict[str, Any]] = []
+    if parser_id in ("sc_transfer_tx", "sinopac_dawho_tx"):
+        for tx, reason in skipped:
+            cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
+            entry = {
+                "kind": "skipped_transfer_ref",
+                "bank": tx.bank or "",
+                "date": tx.date,
+                "amount": float(tx.amount),
+                "reason": reason,
+            }
+            skipped_ref_entries.append(entry)
+            if skipped_transfer_refs is not None and tx.bank and cents > 0:
+                k = (tx.bank, tx.date, cents)
+                skipped_transfer_refs[k] = skipped_transfer_refs.get(k, 0) + 1
+
+    checksum_payload = [c.to_dict() for c in parsed.checksums] + skipped_ref_entries
+
     if not kept and skipped:
         if not dry_run:
             repo.ingest_source_batch(
@@ -399,7 +434,7 @@ def _ingest_parsed_result(
                     "status": "skipped_transfer",
                     "parsed_count": len(parsed.transactions),
                     "checksum_ok": parsed.checksum_ok,
-                    "checksum_details": [c.to_dict() for c in parsed.checksums],
+                    "checksum_details": checksum_payload,
                 },
                 [],
                 [],
@@ -471,7 +506,7 @@ def _ingest_parsed_result(
             "status": "processed",
             "parsed_count": len(parsed.transactions),
             "checksum_ok": parsed.checksum_ok,
-            "checksum_details": [c.to_dict() for c in parsed.checksums],
+            "checksum_details": checksum_payload,
         },
         classified_inserts,
         enriched_reconciles,
@@ -502,6 +537,7 @@ def _run_gmail_for_owner(
     use_llm: bool,
     gemini_key: str | None,
     health: dict[str, Any],
+    skipped_transfer_refs: dict[tuple[str, str, int], int] | None = None,
 ) -> tuple[bool, bool, bool, list[ExistingExpense]]:
     """Run Gmail ingestion for one owner. Returns (had_auth_error, had_partial_failure, had_stmt_insert, existing)."""
     owner_key = owner_cfg.owner.lower()
@@ -634,6 +670,7 @@ def _run_gmail_for_owner(
                 dry_run=args.dry_run,
                 allow_checksum_mismatch=args.allow_checksum_mismatch,
                 health=health,
+                skipped_transfer_refs=skipped_transfer_refs,
             )
             if partial:
                 had_partial_failure = True
@@ -999,6 +1036,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         for owner_cfg in owners:
             processed_map = repo.get_processed_source_keys(owner_cfg.owner)
             existing = repo.get_existing_expenses(since_date="2025-01-01")
+            skipped_refs = repo.get_skipped_transfer_refs(owner_cfg.owner) if hasattr(repo, "get_skipped_transfer_refs") else {}
+            if not isinstance(skipped_refs, dict):
+                skipped_refs = {}
 
             if scoped_source:
                 scoped_channel = str(scoped_source.get("channel") or "gmail")
@@ -1026,6 +1066,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     use_llm=use_llm,
                     gemini_key=gemini_key,
                     health=health,
+                    skipped_transfer_refs=skipped_refs,
                 )
                 if auth_err:
                     had_auth_error = True

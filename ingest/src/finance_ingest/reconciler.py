@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+import re
 from typing import Any
 from rapidfuzz import fuzz
 
@@ -65,14 +66,80 @@ def _same_sign(a: Decimal, b: Decimal) -> bool:
     return (a > 0 and b > 0) or (a < 0 and b < 0)
 
 
+TW_ACQUIRER_PREFIX_RE = re.compile(
+    r"^(?:連支|連加|全支付|街口|悠遊付|一卡通|聯信|優步|優食|a-)\s*[＊*－\-:：]\s*",
+    re.IGNORECASE,
+)
+TW_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:股份有限公司.*$|有限公司.*$|第[一二三四五六七八九十百○〇0-9]+分公司.*$|分公司.*$|營業所.*$)"
+)
+TW_TRAILING_NOISE_RE = re.compile(
+    r"(?:\b[goa]\d{4}\b|\btaichu(?:ng)?\b|\btaipei\b|\bmiaoli\b|\bkaohsi(?:ung)?\b|\btainan\b|\bhsinchu\b|\bnew\s*ta\w*\b|/tw|\btw\b)",
+    re.IGNORECASE,
+)
+NON_MERGEABLE_FEE_RE = re.compile(r"(國外交易服務費|國外交易手續費|循環利息|違約金|回饋|利息)")
+
+
+def _canonicalize_tw_merchant(name: str, aliases: dict[str, str]) -> str:
+    s = normalize_store_name(name, aliases)
+    if not s:
+        return ""
+    s = TW_ACQUIRER_PREFIX_RE.sub("", s)
+    s = TW_TRAILING_NOISE_RE.sub(" ", s)
+    s = TW_LEGAL_SUFFIX_RE.sub("", s)
+    s = re.sub(r"[\s\-－＊*·・、()（）:：]+", " ", s).strip()
+    return s
+
+
 def _store_similarity(a: str, b: str, aliases: dict[str, str]) -> float:
     na = normalize_store_name(a, aliases)
     nb = normalize_store_name(b, aliases)
     if not na or not nb:
         return 0.0
-    if na == nb or na in nb or nb in na:
+    if na == nb or (min(len(na), len(nb)) >= 3 and (na in nb or nb in na)):
         return 100.0
+    ca = _canonicalize_tw_merchant(a, aliases)
+    cb = _canonicalize_tw_merchant(b, aliases)
+    if ca and cb:
+        if ca == cb or (min(len(ca), len(cb)) >= 3 and (ca in cb or cb in ca)):
+            return 100.0
+        best = max(
+            float(fuzz.token_set_ratio(na, nb)),
+            float(fuzz.token_set_ratio(ca, cb)),
+            float(fuzz.partial_ratio(ca, cb)) if min(len(ca), len(cb)) >= 3 else 0.0,
+        )
+        return best
     return float(fuzz.token_set_ratio(na, nb))
+
+
+def _find_same_day_unique_candidate(
+    tx: ParsedTransaction,
+    candidates: list[ExistingExpense],
+    consumed_ids: set[str],
+    incoming_same_day_counts: dict[tuple[str, int], int],
+    *,
+    min_amount: Decimal = Decimal("50"),
+) -> ExistingExpense | None:
+    """Taiwan legal-name vs brand-name fallback: strictly 1-to-1 exact same date + exact amount."""
+    if tx.amount < min_amount:
+        return None
+    if NON_MERGEABLE_FEE_RE.search(tx.store_name):
+        return None
+    amt_cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
+    if incoming_same_day_counts.get((tx.date, amt_cents), 0) != 1:
+        return None
+    matches = [
+        c
+        for c in candidates
+        if c.id not in consumed_ids
+        and _same_sign(tx.amount, c.amount)
+        and c.date == tx.date
+        and abs(tx.amount - c.amount) == Decimal("0")
+        and not NON_MERGEABLE_FEE_RE.search(c.store_name)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
 def _within_fx_or_twd_tolerance(stmt_amt: Decimal, target_amt: Decimal, is_fx: bool) -> bool:
@@ -180,6 +247,12 @@ def reconcile_source(
     same_owner = [e for e in existing_expenses if e.paid_by == owner]
     other_owner = [e for e in existing_expenses if e.paid_by != owner]
 
+    incoming_same_day_counts: dict[tuple[str, int], int] = defaultdict(int)
+    for tx in transactions:
+        if tx.amount != 0:
+            c = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
+            incoming_same_day_counts[(tx.date, c)] += 1
+
     for tx in transactions:
         if tx.amount == 0:
             continue
@@ -272,6 +345,10 @@ def reconcile_source(
                     max_days=3, allow_fx=is_fx, min_similarity=60.0,
                     require_bank=None, aliases=aliases,
                 )
+            if not hit:
+                same_day = _find_same_day_unique_candidate(tx, inv_pool, consumed_ids, incoming_same_day_counts)
+                if same_day:
+                    hit = (same_day, 0.0)
 
             if hit:
                 target, _ = hit
@@ -282,6 +359,7 @@ def reconcile_source(
                     "account_or_card_last4": tx.account_or_card_last4,
                     "statement_period": period_or_ext,
                     "posting_date": tx.posting_date,
+                    "card_store_name": tx.store_name,
                     "reconciled_sources": target.metadata.get("reconciled_sources", []) + [
                         {"type": "cc_stmt", "parser_id": parser_id, "final_amount": float(tx.amount)}
                     ],
@@ -354,9 +432,12 @@ def reconcile_source(
         # Case 3: Bank monthly statement reconciles provisional transfers
         if tx.source_type == "bank_stmt":
             prov_pool = [e for e in same_owner if e.reconciliation_status == "provisional"]
+            # SC /Type3 PDF lacks CJK descriptions ("渣打活存支出"), so allow same-bank exact amount match
+            bank_min_sim = 0.0 if parser_id == "sc_bank_stmt" else 40.0
             hit = _find_best_candidate(
                 tx, prov_pool, consumed_ids,
-                max_days=2, allow_fx=False, min_similarity=40.0,
+                max_days=1 if parser_id == "sc_bank_stmt" else 2,
+                allow_fx=False, min_similarity=bank_min_sim,
                 require_bank=tx.bank, aliases=aliases,
             )
             if hit:
@@ -409,6 +490,10 @@ def reconcile_source(
                 max_days=3, allow_fx=False, min_similarity=60.0,
                 require_bank=None, aliases=aliases,
             )
+            if not hit:
+                same_day = _find_same_day_unique_candidate(tx, enrich_pool, consumed_ids, incoming_same_day_counts)
+                if same_day:
+                    hit = (same_day, 0.0)
             if hit:
                 target, _ = hit
                 consumed_ids.add(target.id)

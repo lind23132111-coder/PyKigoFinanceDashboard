@@ -9,6 +9,14 @@ from keyring.errors import KeyringLocked
 from pypdf import PdfWriter
 import pytest
 
+from finance_ingest import health as _health_mod
+
+
+@pytest.fixture(autouse=True)
+def _isolate_lock_file(monkeypatch, tmp_path):
+    """Prevent CLI unit tests from colliding with a live running finance-ingest lock."""
+    monkeypatch.setattr(_health_mod, "LOCK_FILE", tmp_path / "test_ingest.lock")
+
 from finance_ingest.parsers.base import (
     AccountChecksum,
     ParsedTransaction,
@@ -463,6 +471,85 @@ class TestBidirectionalReconciler:
         assert len(plan.inserts) == 0
         assert len(plan.reconciles) == 1
         assert plan.reconciles[0]["metadata_patch"]["invoice_voided"] is True
+
+    def test_taiwan_merchant_canonicalization_same_day_unique_and_sc_bank_stmt_reconcile(self):
+        existing = [
+            # Acquirer prefix + city/terminal suffix vs corporate legal suffix
+            ExistingExpense(
+                id="exp-tw-1", date="2026-11-10", store_name="連支＊測試快充",
+                amount=Decimal("62"), paid_by="Kigo", is_reviewed=False,
+                einvoice_id=None, reconciliation_status="statement_only", metadata={"bank": "永豐銀行"},
+            ),
+            # Brand name vs corporate legal name (same day, exact amount >= 50, unique 1-to-1)
+            ExistingExpense(
+                id="exp-tw-2", date="2026-11-12", store_name="測試商場G1201 TAICHU",
+                amount=Decimal("699"), paid_by="Kigo", is_reviewed=False,
+                einvoice_id=None, reconciliation_status="statement_only", metadata={"bank": "台新銀行"},
+            ),
+            # Tiny $20 item on same day with different name MUST NOT auto-merge
+            ExistingExpense(
+                id="exp-tw-3", date="2026-11-12", store_name="測試停車扣款",
+                amount=Decimal("20"), paid_by="Kigo", is_reviewed=False,
+                einvoice_id=None, reconciliation_status="provisional", metadata={"bank": "滙豐銀行"},
+            ),
+            # Foreign fee on same day MUST NOT auto-merge with domestic invoice
+            ExistingExpense(
+                id="exp-tw-4", date="2026-11-13", store_name="TESTSHOP 國外交易服務費",
+                amount=Decimal("80"), paid_by="Kigo", is_reviewed=False,
+                einvoice_id=None, reconciliation_status="statement_only", metadata={"bank": "台新銀行"},
+            ),
+            # Provisional SC transfer with rich memo for SC /Type3 PDF reconcile
+            ExistingExpense(
+                id="exp-sc-1", date="2026-11-25", store_name="測試學費轉帳",
+                amount=Decimal("14000"), paid_by="Kigo", is_reviewed=False,
+                einvoice_id=None, reconciliation_status="provisional", metadata={"bank": "渣打銀行"},
+            ),
+        ]
+        inv_txs = [
+            ParsedTransaction(
+                date="2026-11-10", posting_date=None, store_name="測試快充股份有限公司",
+                amount=Decimal("62"), currency="TWD", source_type="mof_einvoice",
+                einvoice_id="AA11110001", items=[{"name": "充電費", "amount": 62}],
+            ),
+            ParsedTransaction(
+                date="2026-11-12", posting_date=None, store_name="示範百貨實業股份有限公司",
+                amount=Decimal("699"), currency="TWD", source_type="mof_einvoice",
+                einvoice_id="AA11110002", items=[{"name": "日用品", "amount": 699}],
+            ),
+            ParsedTransaction(
+                date="2026-11-12", posting_date=None, store_name="示範飲料有限公司",
+                amount=Decimal("20"), currency="TWD", source_type="mof_einvoice",
+                einvoice_id="AA11110003", items=[{"name": "紅茶", "amount": 20}],
+            ),
+            ParsedTransaction(
+                date="2026-11-13", posting_date=None, store_name="示範超商有限公司",
+                amount=Decimal("80"), currency="TWD", source_type="mof_einvoice",
+                einvoice_id="AA11110004", items=[{"name": "便當", "amount": 80}],
+            ),
+        ]
+        plan_inv = reconcile_source(
+            parser_id="mof_einvoice", owner="Kigo", period_or_ext="2026-11",
+            transactions=inv_txs, existing_expenses=existing, rules=_sample_rules(),
+        )
+        rec_targets = {r["target_expense_id"] for r in plan_inv.reconciles}
+        assert rec_targets == {"exp-tw-1", "exp-tw-2"}
+        assert len(plan_inv.inserts) == 2
+        assert {i["einvoice_id"] for i in plan_inv.inserts} == {"AA11110003", "AA11110004"}
+
+        # SC /Type3 bank_stmt ("渣打活存支出") reconciles cleanly onto provisional SC transfer
+        sc_stmt_tx = ParsedTransaction(
+            date="2026-11-25", posting_date=None, store_name="渣打活存支出",
+            amount=Decimal("14000"), currency="TWD", source_type="bank_stmt",
+            bank="渣打銀行", account_or_card_last4="3333",
+        )
+        plan_sc = reconcile_source(
+            parser_id="sc_bank_stmt", owner="Kigo", period_or_ext="2026-11",
+            transactions=[sc_stmt_tx], existing_expenses=existing, rules=_sample_rules(),
+        )
+        assert len(plan_sc.inserts) == 0
+        assert len(plan_sc.reconciles) == 1
+        assert plan_sc.reconciles[0]["target_expense_id"] == "exp-sc-1"
+        assert plan_sc.reconciles[0]["new_status"] == "reconciled"
 
 
 class TestClassifier:
@@ -1268,6 +1355,65 @@ class TestCliPhase2ChannelsAndOps:
             assert mock_health.call_args.args[0]["status"] == "partial_failure"
             assert len(mock_health.call_args.args[0]["failures"]) == 1
             assert fake_repo.ingest_source_batch.call_args.args[0]["status"] == "failed"
+
+    def test_sc_skipped_transfer_refs_suppresses_sc_bank_stmt_own_transfer(self):
+        fake_repo = MagicMock()
+        fake_repo.ingest_source_batch.return_value = {"source_id": "src-sc", "inserted": 0, "reconciled": 0}
+        fake_repo.get_existing_expenses.return_value = []
+        accounts = _sample_accounts()
+        owner_cfg = accounts.owners["Kigo"]
+        skipped_refs: dict[tuple[str, str, int], int] = {}
+        health = {"sources_processed": 0, "expenses_inserted": 0, "expenses_reconciled": 0, "failures": []}
+
+        # 1. sc_transfer_tx detects own-account transfer and records skipped_transfer_ref
+        xfer_res = StatementResult(
+            parser_id="sc_transfer_tx",
+            owner="Kigo",
+            statement_period="2026-11",
+            transactions=[
+                ParsedTransaction(
+                    date="2026-11-15", posting_date=None, store_name="轉台新",
+                    amount=Decimal("20000"), currency="TWD", source_type="bank_tx",
+                    bank="渣打銀行", account_or_card_last4="3333",
+                    counterparty_account="812:00000000002222", counterparty_name="王○明",
+                )
+            ],
+        )
+        st1, _, _, _ = cli._ingest_parsed_result(
+            parsed=xfer_res,
+            src_base={"channel": "gmail", "owner": "Kigo", "external_id": "m1", "attachment_index": 0, "parser_id": "sc_transfer_tx"},
+            period_or_ext="2026-11", label="sc xfer", owner_cfg=owner_cfg, accounts=accounts,
+            rules=_sample_rules(), repo=fake_repo, existing=[], categories=[], goals=[], recent_reviewed=[],
+            use_llm=False, gemini_key=None, dry_run=False, allow_checksum_mismatch=False, health=health,
+            skipped_transfer_refs=skipped_refs,
+        )
+        assert st1 == "skipped_transfer"
+        assert skipped_refs[("渣打銀行", "2026-11-15", 2000000)] == 1
+
+        # 2. sc_bank_stmt with generic "渣打活存支出" for the same date+amount is suppressed
+        stmt_res = StatementResult(
+            parser_id="sc_bank_stmt",
+            owner="Kigo",
+            statement_period="2026-11",
+            transactions=[
+                ParsedTransaction(
+                    date="2026-11-15", posting_date=None, store_name="渣打活存支出",
+                    amount=Decimal("20000"), currency="TWD", source_type="bank_stmt",
+                    bank="渣打銀行", account_or_card_last4="3333",
+                )
+            ],
+            checksums=[make_checksum("渣打台幣活存餘額", "TWD", Decimal("0"), Decimal("0"))],
+        )
+        st2, _, _, _ = cli._ingest_parsed_result(
+            parsed=stmt_res,
+            src_base={"channel": "gmail", "owner": "Kigo", "external_id": "m2", "attachment_index": 0, "parser_id": "sc_bank_stmt"},
+            period_or_ext="2026-11", label="sc stmt", owner_cfg=owner_cfg, accounts=accounts,
+            rules=_sample_rules(), repo=fake_repo, existing=[], categories=[], goals=[], recent_reviewed=[],
+            use_llm=False, gemini_key=None, dry_run=False, allow_checksum_mismatch=False, health=health,
+            skipped_transfer_refs=skipped_refs,
+        )
+        assert st2 == "skipped_transfer"
+        assert skipped_refs[("渣打銀行", "2026-11-15", 2000000)] == 0
 
 
 

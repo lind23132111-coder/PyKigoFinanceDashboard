@@ -21,14 +21,15 @@ class AlreadyRunningError(RuntimeError):
 
 
 @contextmanager
-def acquire_nonblocking_lock(lock_path: Path = LOCK_FILE) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fp = open(lock_path, "w", encoding="utf-8")
+def acquire_nonblocking_lock(lock_path: Path | None = None) -> Iterator[None]:
+    target = lock_path or LOCK_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(target, "w", encoding="utf-8")
     try:
         fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         fp.close()
-        raise AlreadyRunningError(f"Another run holds lock {lock_path}") from exc
+        raise AlreadyRunningError(f"Another run holds lock {target}") from exc
     try:
         yield
     finally:

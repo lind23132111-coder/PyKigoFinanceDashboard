@@ -60,6 +60,32 @@ class SupabaseRepo:
             for r in rows
         }
 
+    def get_skipped_transfer_refs(self, owner: str) -> dict[tuple[str, str, int], int]:
+        """Return {(bank, date, amount_cents): count} for filtered bank transfers (used to dedup sc_bank_stmt)."""
+        rows = self._get_all(
+            "ingestion_sources",
+            {
+                "select": "checksum_details",
+                "owner": f"eq.{owner}",
+                "status": "in.(skipped_transfer,processed)",
+            },
+        )
+        counts: dict[tuple[str, str, int], int] = {}
+        for r in rows:
+            details = r.get("checksum_details") or []
+            if not isinstance(details, list):
+                continue
+            for d in details:
+                if isinstance(d, dict) and d.get("kind") == "skipped_transfer_ref":
+                    bank = str(d.get("bank") or "")
+                    dt = str(d.get("date") or "")
+                    amt = Decimal(str(d.get("amount") or 0))
+                    cents = int((amt * Decimal("100")).quantize(Decimal("1")))
+                    if bank and dt and cents > 0:
+                        k = (bank, dt, cents)
+                        counts[k] = counts.get(k, 0) + 1
+        return counts
+
     def get_processed_content_hashes(self, owner: str) -> dict[str, str]:
         """Return {content_hash: external_id} for completed local_folder files only."""
         rows = self._get_all(
