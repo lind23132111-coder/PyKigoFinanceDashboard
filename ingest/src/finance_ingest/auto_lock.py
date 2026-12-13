@@ -11,7 +11,7 @@ from finance_ingest.config import RulesConfig
 from finance_ingest.parsers.base import normalize_store_name
 
 DEFAULT_MAX_AUTO_AMOUNT = Decimal("3000")
-AMOUNT_CAP_EXEMPT_CATEGORIES = {"水電瓦斯", "房貸"}
+AMOUNT_CAP_EXEMPT_CATEGORIES = {"居住維護", "水電瓦斯", "房貸"}
 NON_LEARNABLE_CATEGORY_NAMES = {"雜項", "未辨識"}
 CONFIRMED_RECURRING_SPIKE_RATIO = Decimal("1.5")
 

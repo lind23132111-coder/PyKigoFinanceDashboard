@@ -28,7 +28,7 @@ export function getSuggestedCategoryId(storeName: string, categories: ExpenseCat
         return findId(['交通機票', '交通運輸']);
     }
     if (name.includes('台電') || name.includes('水費') || name.includes('netflix') || name.includes('瓦斯')) {
-        return findId(['水電瓦斯', '水電費', '其他支出']);
+        return findId(['居住維護', '水電瓦斯', '水電費', '其他支出']);
     }
     if (name.includes('ikea') || name.includes('家樂福') || name.includes('採買')) {
         return findId(['日常採買', '居家生活']);

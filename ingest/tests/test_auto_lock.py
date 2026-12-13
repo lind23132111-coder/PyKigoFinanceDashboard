@@ -22,7 +22,7 @@ CATEGORIES = [
     {"id": "cat-groceries", "name": "日常採買"},
     {"id": "cat-baby", "name": "育兒用品"},
     {"id": "cat-transport", "name": "交通"},
-    {"id": "cat-util", "name": "水電瓦斯"},
+    {"id": "cat-util", "name": "居住維護"},
     {"id": "cat-mortgage", "name": "房貸"},
     {"id": "cat-medical", "name": "生產醫療"},
     {"id": "cat-fun", "name": "休閒娛樂"},
@@ -36,7 +36,7 @@ def _base_rules() -> RulesConfig:
         classification_rules=[
             ClassificationRule(pattern=r"starbucks|麥當勞|壽司郎", match_items=False, category="餐飲外食", paid_for="Both"),
             ClassificationRule(pattern=r"(?<![a-z])uber(?![a-z])(?!\s*eats)|優步|高鐵|停車|etag", match_items=False, category="交通", paid_for="Both"),
-            ClassificationRule(pattern=r"台電|台灣電力|台水|省自來水|欣中|中華電信", match_items=False, category="水電瓦斯", paid_for="Both"),
+            ClassificationRule(pattern=r"台電|台灣電力|台水|省自來水|欣中|中華電信|管理費", match_items=False, category="居住維護", paid_for="Both"),
         ],
     )
 

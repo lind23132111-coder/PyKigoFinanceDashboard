@@ -6,7 +6,7 @@ import type {
 } from "../types/expenses.ts";
 
 export const DEFAULT_MAX_AUTO_AMOUNT = 3000;
-export const AMOUNT_CAP_EXEMPT_CATEGORIES = new Set(["水電瓦斯", "房貸"]);
+export const AMOUNT_CAP_EXEMPT_CATEGORIES = new Set(["居住維護", "水電瓦斯", "房貸"]);
 export const NON_LEARNABLE_CATEGORY_NAMES = new Set(["雜項", "未辨識"]);
 export const CONFIRMED_RECURRING_SPIKE_RATIO = 1.5;
 

@@ -108,7 +108,7 @@ test("evaluateRuleAutoLock enforces NT$3,000 cap, utility exemption, and multi-c
     assert.equal(r2.categoryId, "cat-food");
     assert.equal(r2.blockedReason, "amount_above_cap");
 
-    // Utility >= 3000 -> exempt -> auto lock
+    // Utility >= 3000 -> exempt -> auto lock (both legacy 水電瓦斯 and renamed 居住維護)
     const r3 = evaluateRuleAutoLock(
         { store_name: "台電公司電費", amount: 4550, is_duplicate: false, is_dismissed: false, metadata: {} },
         rules,
@@ -116,6 +116,14 @@ test("evaluateRuleAutoLock enforces NT$3,000 cap, utility exemption, and multi-c
     );
     assert.equal(r3.autoApprove, true);
     assert.equal(r3.categoryId, "cat-util");
+
+    const r3b = evaluateRuleAutoLock(
+        { store_name: "台電公司電費", amount: 4550, is_duplicate: false, is_dismissed: false, metadata: {} },
+        rules,
+        { "cat-food": "餐飲外食", "cat-util": "居住維護" }
+    );
+    assert.equal(r3b.autoApprove, true);
+    assert.equal(r3b.categoryId, "cat-util");
 
     // 7-11 without items -> blocked despite hostile merchant rule
     const r4 = evaluateRuleAutoLock(
