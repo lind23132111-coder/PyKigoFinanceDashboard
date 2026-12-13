@@ -388,15 +388,30 @@ def test_real_rules_yaml_fixes_transport_category_and_uber_word_boundary():
     real_rules = load_rules_config(repo_root / "ingest" / "config" / "rules.yaml")
 
     txs = [
-        {"date": "2026-12-01", "store_name": "Uber優步福爾摩沙", "amount": 320, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "Uber優步福爾摩沙", "amount": 320, "paid_by": "Kigo", "paid_for": "PY", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步福爾摩沙股份有限公司", "amount": 280, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步－示範燒臘 示範店", "amount": 350, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步－飛狗衛星車隊", "amount": 210, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步福爾摩沙股份有限公司－中天Taipei", "amount": 328, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步福爾摩沙股份有限公司－Ｑ Taipei", "amount": 225, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "UBER *TRIP HELP.UBER.C", "amount": 345, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
+        {"date": "2026-12-01", "store_name": "優步－全聯福利中心 示範店", "amount": 557, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
         {"date": "2026-12-01", "store_name": "樂購蝦皮－shubert001TAIPEI", "amount": 2390, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
         {"date": "2026-12-01", "store_name": "省自來水公司水費", "amount": 336, "paid_by": "Kigo", "paid_for": "Both", "metadata": {}},
     ]
     out = classify_transactions(txs, rules=real_rules, categories=CATEGORIES, goals=[], recent_reviewed=[], use_llm=False)
 
-    assert out[0]["category_id"] == "cat-transport"
-    assert out[1]["category_id"] is None  # 'hubert' must NOT match 'uber'
-    assert out[2]["category_id"] == "cat-util"
+    assert out[0]["category_id"] == "cat-food"
+    assert out[0]["paid_for"] == "Both"
+    assert out[1]["category_id"] == "cat-food"
+    assert out[2]["category_id"] == "cat-food"
+    assert out[3]["category_id"] == "cat-transport"
+    assert out[4]["category_id"] == "cat-transport"
+    assert out[5]["category_id"] == "cat-transport"
+    assert out[6]["category_id"] == "cat-transport"
+    assert out[7]["category_id"] is None  # multi-category store (全聯) must not auto-classify as food
+    assert out[8]["category_id"] is None  # 'hubert' must NOT match 'uber'
+    assert out[9]["category_id"] == "cat-util"
 
 
 def test_match_items_deterministically_ignores_noise_and_flags_conflict():

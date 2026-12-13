@@ -40,9 +40,9 @@ multi_category_merchants:
 classification_rules:
   - { pattern: "幫寶適|卡多摩|丁丁藥局|酷咕鴨|麗嬰房|尿布|奶粉|奶瓶|托嬰|兒科", match_items: true, category: "育兒用品", paid_for: "Both" }
   - { pattern: "中華電信|台灣自來水|省自來水|自來水|台水|台灣電力|台電|欣中|天然氣|遠傳|台灣大哥大", match_items: false, category: "水電瓦斯", paid_for: "Both" }
-  - { pattern: "高鐵|台鐵|台灣高鐵|長榮航空|中華航空|星宇航空|(?<![a-z])uber(?![a-z])(?!\\s*eats)|優步|yoxi|55688|台灣大車隊|中華大車隊|中油|台塑石油|全國加油|etag|停車|星舟快充|傑森電能|悠遊卡自動加值", match_items: false, category: "交通", paid_for: "Both" }
+  - { pattern: "高鐵|台鐵|台灣高鐵|長榮航空|中華航空|星宇航空|(?<![a-z])uber\\s*\\*?\\s*(?:trip|pending)|ubr\\*\\s*pending|(?:優步|(?<![a-z])uber).*?(?:車隊|衛星車|中天|飛狗|永保|皇冠|[qｑ]\\s*(?:taipei|taxi))|yoxi|55688|台灣大車隊|中華大車隊|中油|台塑石油|全國加油|etag|停車|星舟快充|傑森電能|悠遊卡自動加值", match_items: false, category: "交通", paid_for: "Both" }
   - { pattern: "宜家|ikea|特力屋|無印良品|muji|hola|宜得利|nitori", match_items: false, category: "軟裝家具", paid_for: "Both" }
-  - { pattern: "星巴克|starbucks|麥當勞|肯德基|摩斯|壽司郎|藏壽司|uber eats|foodpanda|鼎泰豐|瓦城|海底撈|路易莎|cama|迷客夏|50嵐|清心|麻古", match_items: false, category: "餐飲外食", paid_for: "Both" }
+  - { pattern: "星巴克|starbucks|麥當勞|肯德基|摩斯|壽司郎|藏壽司|uber eats|優步福爾摩沙|(?:優步|優食)[－\\-](?!.*(?:屈臣氏|康是美|寶雅|藥局))|foodpanda|鼎泰豐|瓦城|海底撈|路易莎|cama|迷客夏|50嵐|清心|麻古", match_items: false, category: "餐飲外食", paid_for: "Both" }
   - { pattern: "屈臣氏|康是美|寶雅", match_items: false, category: "日常採買", paid_for: "Both" }
   - { pattern: "anthropic|google cloud|openai|cursor|github|spotify|chatgpt|claude", match_items: false, category: null, paid_for: "Kigo" }
 
