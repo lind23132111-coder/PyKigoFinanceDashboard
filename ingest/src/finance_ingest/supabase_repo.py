@@ -281,3 +281,20 @@ class SupabaseRepo:
             json={"status": "failed", "error_message": "Marked for replay"},
         ).raise_for_status()
         return deleted
+
+    def get_recurring_bills(self) -> list[dict[str, Any]]:
+        """Fetch all recurring_bills rows for non-destructive merge."""
+        return self._get_all("recurring_bills", {"select": "*"})
+
+    def upsert_recurring_bills(self, payloads: list[dict[str, Any]]) -> int:
+        """Upsert detected recurring bills idempotently on fingerprint."""
+        if not payloads:
+            return 0
+        r = self._client.post(
+            f"{self.base_url}/recurring_bills",
+            params={"on_conflict": "fingerprint"},
+            headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json=payloads,
+        )
+        r.raise_for_status()
+        return len(r.json() or [])

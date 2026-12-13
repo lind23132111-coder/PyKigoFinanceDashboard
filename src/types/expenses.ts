@@ -110,3 +110,36 @@ export interface Settlement {
     notes?: string;
     created_at: string;
 }
+
+export type RecurringBillGroup = 'housing_transfer' | 'living' | 'installment';
+
+export type RecurringCadence = 'monthly' | 'bimonthly' | 'quarterly' | 'semiannual' | 'annual';
+
+export type RecurringBillStatus = 'candidate' | 'confirmed' | 'paused' | 'dismissed';
+
+export interface RecurringBill {
+    id: string;
+    fingerprint: string;
+    name: string;
+    owner: 'Kigo' | 'PY' | 'Both';
+    bill_group: RecurringBillGroup;
+    cadence: RecurringCadence;
+    status: RecurringBillStatus;
+    expected_amount: number;
+    amount_min?: number | null;
+    amount_max?: number | null;
+    amount_cv?: number | null;
+    payment_method?: string | null;
+    category_id?: string | null;
+    anchor_day?: number | null;
+    observed_count: number;
+    median_gap_days?: number | null;
+    first_seen_date?: string | null;
+    last_seen_date?: string | null;
+    next_expected_date?: string | null;
+    end_date?: string | null;
+    notes?: string | null;
+    metadata?: Record<string, unknown>;
+    created_at: string;
+    updated_at: string;
+}

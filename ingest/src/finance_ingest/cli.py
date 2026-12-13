@@ -1216,6 +1216,148 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _select_statement_pdf(attachments: list[Any]) -> Any | None:
+    return next(
+        (
+            a
+            for a in attachments
+            if a.filename.lower().endswith(".pdf")
+            and "paymentslip" not in a.filename.lower()
+            and "繳款聯" not in a.filename
+        ),
+        None,
+    )
+
+
+def cmd_detect_recurring(args: argparse.Namespace) -> int:
+    """Analyze expense & optional Gmail history to detect monthly/bi-monthly/quarterly/annual fixed bills."""
+    from datetime import timedelta
+    from finance_ingest.recurring_detector import (
+        RecurringEvent,
+        detect_recurring_bills,
+        merge_detected_with_existing,
+    )
+
+    accounts, _ = _load_configs()
+    owners = _select_owners(accounts, args.owner)
+    repo = _make_repo(args.schema)
+    try:
+        events: list[RecurringEvent] = []
+        # 1. Load historical expenses from target schema
+        db_rows = repo._get_all(
+            "expenses",
+            {
+                "select": "date,store_name,amount,paid_by,category_id,is_dismissed,metadata",
+                "is_dismissed": "eq.false",
+            },
+        )
+        owner_set = {o.owner for o in owners}
+        for r in db_rows:
+            ow = str(r.get("paid_by") or "")
+            if ow not in owner_set:
+                continue
+            amt = Decimal(str(r.get("amount") or 0))
+            if amt <= 0:
+                continue
+            meta = r.get("metadata") or {}
+            events.append(
+                RecurringEvent(
+                    owner=ow,
+                    source=str(meta.get("parser_id") or meta.get("source_type") or "db"),
+                    merchant=str(r.get("store_name") or ""),
+                    date=str(r["date"]),
+                    amount=amt,
+                    installment=meta.get("installment"),
+                    category_id=r.get("category_id"),
+                )
+            )
+
+        # 2. Optional deep Gmail scan (captures 12-month history & mortgage/housing transfers excluded from expenses)
+        scan_months = int(getattr(args, "scan_gmail_months", 0) or 0)
+        if scan_months > 0:
+            since_dt = _today() - timedelta(days=scan_months * 31)
+            since_slash = since_dt.strftime("%Y/%m/%d")
+            for cfg in owners:
+                client = GwsGmailClient(cfg.gws_config_dir)
+                client.probe_profile()
+                q_bank = (
+                    f"(from:SCBTW.TW@sc.com OR from:mma@sinopac.com OR from:Service@sinopac.com) "
+                    f"(轉帳 OR 預約 OR DAWHO OR 代扣繳) after:{since_slash}"
+                )
+                for mid in client.list_message_ids(q_bank, max_results=120):
+                    md = client.get_metadata(mid)
+                    pid = route_gmail_message(md.sender, md.subject, [])
+                    if pid not in ("sc_transfer_tx", "sinopac_dawho_tx", "sinopac_autodebit"):
+                        continue
+                    html, _ = client.get_full_message(mid)
+                    res = _parse_gmail_item(parser_id=pid, owner_cfg=cfg, html_body=html, attachment_bytes=None)
+                    for tx in res.transactions:
+                        if tx.amount > 0:
+                            events.append(
+                                RecurringEvent(
+                                    owner=cfg.owner,
+                                    source=pid,
+                                    merchant=tx.store_name,
+                                    date=tx.date,
+                                    amount=tx.amount,
+                                    counterparty_account=tx.counterparty_account or "",
+                                    counterparty_name=tx.counterparty_name or "",
+                                )
+                            )
+
+                q_cc = (
+                    f"((from:webmaster@bhurecv.taishinbank.com.tw 台新信用卡電子帳單) OR "
+                    f"(from:ebillservice@newebill.banksinopac.com.tw 信用卡 電子帳單)) after:{since_slash}"
+                )
+                for mid in client.list_message_ids(q_cc, max_results=30):
+                    md = client.get_metadata(mid)
+                    pid = route_gmail_message(md.sender, md.subject, [])
+                    if pid not in ("taishin_cc_stmt", "sinopac_cc_stmt"):
+                        continue
+                    html, atts = client.get_full_message(mid)
+                    target_att = _select_statement_pdf(atts)
+                    if not target_att:
+                        continue
+                    pb = client.download_attachment(mid, target_att.attachment_id)
+                    try:
+                        res = _parse_gmail_item(parser_id=pid, owner_cfg=cfg, html_body=html, attachment_bytes=pb)
+                    except (InvalidPdfPasswordError, KeychainNotFoundError, KeychainLockedError):
+                        continue
+                    for tx in res.transactions:
+                        if tx.amount > 0:
+                            events.append(
+                                RecurringEvent(
+                                    owner=cfg.owner,
+                                    source=pid,
+                                    merchant=tx.store_name,
+                                    date=tx.date,
+                                    amount=tx.amount,
+                                    installment=(tx.raw_flags or {}).get("is_installment"),
+                                )
+                            )
+
+        detected = detect_recurring_bills(events, as_of_date=_today())
+        existing = [] if args.dry_run else repo.get_recurring_bills()
+        payloads = merge_detected_with_existing(detected, existing)
+
+        if args.json:
+            print(json.dumps(payloads, ensure_ascii=False, indent=2))
+        else:
+            print(f"Detected {len(payloads)} recurring/fixed bill(s) for schema='{args.schema}':")
+            for p in payloads:
+                print(
+                    f"  [{p['status']:9s}] [{p['bill_group']:16s}] {p['owner']:4s} | {p['cadence']:10s} | "
+                    f"NT${p['expected_amount']:9,.0f} | n={p['observed_count']:2d} | next={p['next_expected_date']} | {p['name']}"
+                )
+
+        if not args.dry_run and payloads:
+            upserted = repo.upsert_recurring_bills(payloads)
+            print(f"Upserted {upserted} recurring_bills row(s) into {args.schema}.recurring_bills.")
+    finally:
+        repo.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="finance-ingest")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1252,6 +1394,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--schema", choices=["dev", "public"], default="dev")
     p_rep.add_argument("--source-id", type=str, required=True)
     p_rep.set_defaults(func=cmd_replay)
+
+    p_rec = sub.add_parser("detect-recurring", help="Analyze expense & Gmail history to detect monthly/bi-monthly/quarterly/annual fixed bills")
+    p_rec.add_argument("--schema", choices=["dev", "public"], default="dev")
+    p_rec.add_argument("--owner", choices=["all", "kigo", "py"], default="all")
+    p_rec.add_argument("--scan-gmail-months", type=int, default=0, help="Optional deep Gmail scan window in months (e.g. 12) including housing transfers")
+    p_rec.add_argument("--dry-run", action="store_true")
+    p_rec.add_argument("--json", action="store_true")
+    p_rec.set_defaults(func=cmd_detect_recurring)
 
     return p
 

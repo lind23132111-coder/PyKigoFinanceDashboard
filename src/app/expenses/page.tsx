@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
     Plus,
     Zap,
@@ -11,7 +11,8 @@ import {
     Users2,
     BarChart3,
     CheckCircle,
-    Calendar
+    Calendar,
+    Repeat
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -36,6 +37,10 @@ import {
 import { StatCard } from "@/components/expenses/StatCard";
 import { ExpenseCategoryChart } from "@/components/expenses/ExpenseCategoryChart";
 import { PipelineAnomalyBanner } from "@/components/expenses/PipelineAnomalyBanner";
+import { RecurringBillsPanel } from "@/components/expenses/RecurringBillsPanel";
+import { getRecurringBills } from "@/app/actions/recurring";
+import { summarizeRecurringBills } from "@/lib/recurring-helpers";
+import type { RecurringBill } from "@/types/expenses";
 
 export default function ExpensesPage() {
     const {
@@ -131,6 +136,25 @@ export default function ExpensesPage() {
         [currentMonthExpenses, daysCount]);
 
     // Goal progress (if activeTab is a goal)
+    const [viewMode, setViewMode] = useState<'ledger' | 'recurring'>('ledger');
+    const [recurringBills, setRecurringBills] = useState<RecurringBill[]>([]);
+    const [recurringMigrationMissing, setRecurringMigrationMissing] = useState(false);
+
+    const loadRecurring = useCallback(async () => {
+        const res = await getRecurringBills();
+        setRecurringBills(res.bills);
+        setRecurringMigrationMissing(res.migrationMissing);
+    }, []);
+
+    useEffect(() => {
+        loadRecurring();
+    }, [loadRecurring]);
+
+    const recurringSummary = useMemo(
+        () => summarizeRecurringBills(recurringBills),
+        [recurringBills]
+    );
+
     const activeGoal = React.useMemo(() =>
         goals.find(g => g.id === activeTab) || null,
         [goals, activeTab]);
@@ -195,6 +219,52 @@ export default function ExpensesPage() {
 
             <PipelineAnomalyBanner anomalies={anomalies} />
 
+            {/* Top View Switcher: Ledger vs Fixed / Recurring Bills */}
+            <div className="inline-flex items-center gap-1.5 bg-gray-100/80 p-1.5 rounded-2xl border border-gray-200/70">
+                <button
+                    onClick={() => setViewMode('ledger')}
+                    className={cn(
+                        "inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs md:text-sm font-black transition-all",
+                        viewMode === 'ledger'
+                            ? "bg-white text-indigo-600 shadow-sm"
+                            : "text-gray-500 hover:text-gray-800"
+                    )}
+                >
+                    <LayoutGrid className="w-4 h-4" />
+                    收支總覽與審核
+                </button>
+                <button
+                    onClick={() => setViewMode('recurring')}
+                    className={cn(
+                        "inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs md:text-sm font-black transition-all",
+                        viewMode === 'recurring'
+                            ? "bg-white text-indigo-600 shadow-sm"
+                            : "text-gray-500 hover:text-gray-800"
+                    )}
+                >
+                    <Repeat className="w-4 h-4" />
+                    固定支出分析
+                    {recurringSummary.candidateCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black">
+                            {recurringSummary.candidateCount} 待審
+                        </span>
+                    )}
+                    {recurringSummary.overdueCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black">
+                            {recurringSummary.overdueCount} 逾期
+                        </span>
+                    )}
+                </button>
+            </div>
+
+            {viewMode === 'recurring' ? (
+                <RecurringBillsPanel
+                    bills={recurringBills}
+                    migrationMissing={recurringMigrationMissing}
+                    onRefresh={loadRecurring}
+                />
+            ) : (
+            <>
             {/* Main Content Grid */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
                 {/* Stats Section */}
@@ -442,6 +512,8 @@ export default function ExpensesPage() {
                     </button>
                 </div>
             </div>
+            </>
+            )}
 
             {/* Modals Assembly */}
             <ExpenseModals
