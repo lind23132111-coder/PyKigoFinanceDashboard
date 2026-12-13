@@ -768,4 +768,43 @@ def test_real_taiwan_bank_pdf_layouts_synthetic_regression():
     assert r_sc.transactions[0].amount == Decimal("3000.00")
 
 
+def test_taishin_cc_negative_fx_refund_preserves_twd_amount_and_checksum():
+    ts_cc = """
+                                          115年  10月 信用卡電子帳單
+        +本期新增款項          -1,774
+           消費日 入帳起息日消費明細                  新臺幣金額  外幣折算日   消費地  幣別  外幣金額
+                      示範卡 (卡號末四碼:1234)
+          115/09/15 115/09/18 權益類扣回海外回饋－1,819 45
+          115/09/15 115/09/18 ACME HOTEL VIENNA -1,819 0917 AT EUR -50.00
+    """
+    res = parse_taishin_cc_stmt_text(ts_cc, owner="Kigo")
+    assert res.checksum_ok is True
+    assert len(res.transactions) == 2
+    assert res.transactions[1].store_name == "ACME HOTEL VIENNA"
+    assert res.transactions[1].amount == Decimal("-1819")
+    assert res.transactions[1].fx_original == {"currency": "EUR", "amount": -50.0}
+
+
+def test_sinopac_cc_wrapped_three_line_fx_fee_and_negative_fx_refund():
+    sp_cc = """
+                               2026年10月 信用卡電子帳單
+     結帳日                          2026/10/18
+     本期金額合計（含退款/調整）                 250
+      10/05 10/08 1111 ACME RIDE TOKYO JP 345 10/03 JPY1,700.00
+      ACME RIDE 國外交易服務
+      10/05 10/08 1111 5
+      費
+      10/06 10/09 1111 ACME REFUND -100 10/05 JPY-500.00
+    """
+    res = parse_sinopac_cc_stmt_text(sp_cc, owner="Kigo")
+    assert res.checksum_ok is True
+    assert len(res.transactions) == 3
+    assert res.transactions[1].amount == Decimal("5")
+    assert "ACME RIDE" in res.transactions[1].store_name
+    assert "國外交易服務費" in res.transactions[1].store_name
+    assert res.transactions[2].amount == Decimal("-100")
+    assert res.transactions[2].fx_original == {"currency": "JPY", "amount": -500.0}
+
+
+
 

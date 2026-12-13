@@ -48,7 +48,7 @@ def parse_taishin_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
 
     txs: list[ParsedTransaction] = []
     date_pair_re = re.compile(r"^\s*(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(\d{2,4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+?)\s*$")
-    fx_tail_re = re.compile(r"(?:\s+(\d{4}))?\s+([A-Z]{2})\s+([A-Z]{3})\s+([\d,]+(?:\.\d+)?)\s*$")
+    fx_tail_re = re.compile(r"(?:\s+(\d{4}))?\s+([A-Z]{2})\s+([A-Z]{3})\s+(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s*$")
     country_tail_re = re.compile(r"\s+([A-Z]{2})\s*$")
     amt_tail_re = re.compile(r"^(.*?)\s*(?:(?:NT\$|TWD)\s*)?(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s*$")
 

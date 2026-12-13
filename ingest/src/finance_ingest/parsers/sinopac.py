@@ -213,22 +213,38 @@ def parse_sinopac_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
     )
     # Real SinoPac PDF format: MM/DD MM/DD <4-digit last4> <desc + twd + optional fx / unbilled>
     mmdd_re = re.compile(r"^\s*(\d{2}/\d{2})\s+(\d{2}/\d{2})\s+(\d{4})\s+(.+?)\s*$")
-    fx_tail_re = re.compile(r"\s+(\d{2}/\d{2})\s+([A-Z]{3})\s*([\d,]+(?:\.\d+)?)\s*$")
+    fx_tail_re = re.compile(r"\s+(\d{2}/\d{2})\s+([A-Z]{3})\s*(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s*$")
     two_amt_re = re.compile(r"^(.*?)\s+(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s+([\d,]+(?:\.\d+)?)\s*$")
     one_amt_re = re.compile(r"^(.*?)\s+(?:(?:NT\$|TWD)\s*)?(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))\s*$")
+    only_amt_re = re.compile(r"^(?:(?:NT\$|TWD)\s*)?(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))$")
+    non_wrap_prefix_re = re.compile(
+        r"^(?:結帳日|繳款截止日|本期|上期|前期|國內|國外|信用額度|您的正卡|帳單分期|【|\*|若您|消費日|入帳日)"
+    )
 
+    lines = text.splitlines()
     in_unbilled_installment_table = False
-    for line in text.splitlines():
+    pending_desc_above = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        stripped = line.strip()
+        if not stripped:
+            pending_desc_above = ""
+            continue
         if "未到期分期" in line and "分期未到期" not in line:
             in_unbilled_installment_table = True
+            pending_desc_above = ""
             continue
         if in_unbilled_installment_table:
             continue
         if SKIP_CC_LINE_RE.search(line):
+            pending_desc_above = ""
             continue
 
         m = line_re.match(line)
         if m:
+            pending_desc_above = ""
             try:
                 tx_date = parse_roc_or_ad_date(m.group(1))
                 post_date = parse_roc_or_ad_date(m.group(2))
@@ -259,6 +275,7 @@ def parse_sinopac_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
                 tx_date = _resolve_mmdd_year(mm.group(1), stmt_year, stmt_month)
                 post_date = _resolve_mmdd_year(mm.group(2), stmt_year, stmt_month)
             except ValueError:
+                pending_desc_above = ""
                 continue
             last4 = mm.group(3)
             rest = mm.group(4).strip()
@@ -286,14 +303,42 @@ def parse_sinopac_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
                         amount = None
             if amount is None:
                 m1 = one_amt_re.match(rest)
-                if not m1:
-                    continue
-                try:
-                    store = re.sub(r"\s+", " ", m1.group(1)).strip()
-                    amount = parse_decimal_amount(m1.group(2))
-                except ValueError:
-                    continue
-            if amount == 0:
+                if m1:
+                    try:
+                        store = re.sub(r"\s+", " ", m1.group(1)).strip()
+                        amount = parse_decimal_amount(m1.group(2))
+                    except ValueError:
+                        amount = None
+                else:
+                    m_only = only_amt_re.match(rest)
+                    if m_only and pending_desc_above:
+                        try:
+                            amount = parse_decimal_amount(m_only.group(1))
+                        except ValueError:
+                            amount = None
+                        if amount is not None:
+                            desc_below = ""
+                            if i < len(lines):
+                                nxt = lines[i].strip()
+                                next_is_following_wrap_head = False
+                                if i + 1 < len(lines):
+                                    m_after = mmdd_re.match(lines[i + 1])
+                                    if m_after and only_amt_re.match(m_after.group(4).strip()):
+                                        next_is_following_wrap_head = True
+                                if (
+                                    nxt
+                                    and len(nxt) <= 12
+                                    and not next_is_following_wrap_head
+                                    and not mmdd_re.match(lines[i])
+                                    and not line_re.match(lines[i])
+                                    and not SKIP_CC_LINE_RE.search(nxt)
+                                    and not non_wrap_prefix_re.match(nxt)
+                                ):
+                                    desc_below = nxt
+                                    i += 1
+                            store = re.sub(r"\s+", " ", f"{pending_desc_above}{desc_below}").strip()
+            pending_desc_above = ""
+            if amount is None or amount == 0:
                 continue
             if not inst_val:
                 inst_m = INSTALLMENT_RE.search(store)
@@ -312,6 +357,12 @@ def parse_sinopac_cc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> St
                     raw_flags={"is_installment": inst_val},
                 )
             )
+            continue
+
+        if not non_wrap_prefix_re.match(stripped) and not re.match(r"^\d{2}/\d{2}\s+\d{2}/\d{2}", stripped):
+            pending_desc_above = stripped
+        else:
+            pending_desc_above = ""
 
     checksums: list[AccountChecksum] = []
     if expected_total is not None:
