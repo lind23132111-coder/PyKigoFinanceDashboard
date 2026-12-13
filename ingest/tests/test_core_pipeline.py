@@ -551,6 +551,167 @@ class TestBidirectionalReconciler:
         assert plan_sc.reconciles[0]["target_expense_id"] == "exp-sc-1"
         assert plan_sc.reconciles[0]["new_status"] == "reconciled"
 
+    def test_named_second_hsbc_alert_upgrades_generic_placeholder_in_place(self):
+        existing = [
+            ExistingExpense(
+                id="exp-hsbc-1",
+                date="2026-09-21",
+                store_name="滙豐刷卡消費",
+                amount=Decimal("12500"),
+                paid_by="PY",
+                is_reviewed=False,
+                einvoice_id=None,
+                reconciliation_status="provisional",
+                metadata={"bank": "滙豐銀行", "parser_id": "hsbc_cc_instant"},
+            )
+        ]
+        second_alert = ParsedTransaction(
+            date="2026-09-21",
+            posting_date=None,
+            store_name="示範醫院 Taipei City TW",
+            amount=Decimal("12500"),
+            currency="TWD",
+            source_type="cc_instant",
+            bank="滙豐銀行",
+            account_or_card_last4="1111",
+            einvoice_id=None,
+            items=[],
+            fx_original=None,
+            raw_category_hint=None,
+            counterparty_account=None,
+            counterparty_name=None,
+            raw_flags={},
+        )
+        plan = reconcile_source(
+            parser_id="hsbc_cc_instant",
+            owner="PY",
+            period_or_ext="msg-hsbc-2",
+            transactions=[second_alert],
+            existing_expenses=existing,
+            rules=_sample_rules(),
+        )
+        assert len(plan.inserts) == 0
+        assert len(plan.reconciles) == 1
+        assert plan.reconciles[0]["target_expense_id"] == "exp-hsbc-1"
+        assert plan.reconciles[0]["new_store_name"] == "示範醫院 Taipei City TW"
+
+    def test_cc_stmt_upgrades_generic_linepay_but_rejects_trailing_dash_and_preserves_specific(self):
+        existing = [
+            ExistingExpense(
+                id="exp-lp-1",
+                date="2026-06-18",
+                store_name="LINE Pay",
+                amount=Decimal("3000"),
+                paid_by="Kigo",
+                is_reviewed=False,
+                einvoice_id=None,
+                reconciliation_status="provisional",
+                metadata={"bank": "永豐銀行"},
+            ),
+            ExistingExpense(
+                id="exp-np-1",
+                date="2026-07-23",
+                store_name="藍新",
+                amount=Decimal("4200"),
+                paid_by="Kigo",
+                is_reviewed=False,
+                einvoice_id=None,
+                reconciliation_status="provisional",
+                metadata={"bank": "永豐銀行"},
+            ),
+            ExistingExpense(
+                id="exp-sb-1",
+                date="2026-07-24",
+                store_name="星巴克示範店",
+                amount=Decimal("180"),
+                paid_by="Kigo",
+                is_reviewed=False,
+                einvoice_id=None,
+                reconciliation_status="provisional",
+                metadata={"bank": "永豐銀行"},
+            ),
+        ]
+        stmt_txs = [
+            ParsedTransaction(
+                date="2026-06-18", posting_date="2026-06-23", store_name="連加＊ＬＩＮＥＰＡＹ＊示範餐館",
+                amount=Decimal("3000"), currency="TWD", source_type="cc_stmt",
+                bank="永豐銀行", account_or_card_last4="1234", einvoice_id=None,
+                items=[], fx_original=None, raw_category_hint=None,
+                counterparty_account=None, counterparty_name=None, raw_flags={},
+            ),
+            ParsedTransaction(
+                date="2026-07-23", posting_date="2026-07-28", store_name="藍新－",
+                amount=Decimal("4200"), currency="TWD", source_type="cc_stmt",
+                bank="永豐銀行", account_or_card_last4="1234", einvoice_id=None,
+                items=[], fx_original=None, raw_category_hint=None,
+                counterparty_account=None, counterparty_name=None, raw_flags={},
+            ),
+            ParsedTransaction(
+                date="2026-07-24", posting_date="2026-07-28", store_name="星巴克示範店TAIPEI",
+                amount=Decimal("180"), currency="TWD", source_type="cc_stmt",
+                bank="永豐銀行", account_or_card_last4="1234", einvoice_id=None,
+                items=[], fx_original=None, raw_category_hint=None,
+                counterparty_account=None, counterparty_name=None, raw_flags={},
+            ),
+        ]
+        plan = reconcile_source(
+            parser_id="sinopac_cc_stmt",
+            owner="Kigo",
+            period_or_ext="2026-08",
+            transactions=stmt_txs,
+            existing_expenses=existing,
+            rules=_sample_rules(),
+        )
+        assert len(plan.inserts) == 0
+        rec_by_id = {r["target_expense_id"]: r for r in plan.reconciles}
+        assert rec_by_id["exp-lp-1"]["new_store_name"] == "連加＊ＬＩＮＥＰＡＹ＊示範餐館"
+        assert rec_by_id["exp-np-1"].get("new_store_name") is None
+        assert rec_by_id["exp-sb-1"].get("new_store_name") is None
+
+    def test_sc_bank_tx_upgrades_generic_sc_bank_stmt_placeholder_in_place(self):
+        existing = [
+            ExistingExpense(
+                id="exp-sc-stmt-1",
+                date="2026-10-30",
+                store_name="渣打活存支出",
+                amount=Decimal("18900"),
+                paid_by="PY",
+                is_reviewed=False,
+                einvoice_id=None,
+                reconciliation_status="statement_only",
+                metadata={"bank": "渣打銀行", "parser_id": "sc_bank_stmt"},
+            )
+        ]
+        sc_tx = ParsedTransaction(
+            date="2026-10-30",
+            posting_date=None,
+            store_name="示範充電樁",
+            amount=Decimal("18900"),
+            currency="TWD",
+            source_type="bank_tx",
+            bank="渣打銀行",
+            account_or_card_last4="3333",
+            einvoice_id=None,
+            items=[],
+            fx_original=None,
+            raw_category_hint=None,
+            counterparty_account=None,
+            counterparty_name=None,
+            raw_flags={},
+        )
+        plan = reconcile_source(
+            parser_id="sc_transfer_tx",
+            owner="PY",
+            period_or_ext="msg-sc-1",
+            transactions=[sc_tx],
+            existing_expenses=existing,
+            rules=_sample_rules(),
+        )
+        assert len(plan.inserts) == 0
+        assert len(plan.reconciles) == 1
+        assert plan.reconciles[0]["target_expense_id"] == "exp-sc-stmt-1"
+        assert plan.reconciles[0]["new_store_name"] == "示範充電樁"
+
 
 class TestClassifier:
     def test_rules_match_items_and_goal_id_without_calling_llm(self):

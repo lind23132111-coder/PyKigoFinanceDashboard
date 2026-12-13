@@ -474,24 +474,25 @@ def _ingest_parsed_result(
         confirmed_recurring=confirmed_recurring,
     )
 
-    # Re-classify unreviewed expenses enriched with e-invoice line items
+    # Re-classify unreviewed expenses enriched with e-invoice line items or upgraded concrete store names
     existing_by_id = {e.id: e for e in existing}
     enriched_reconciles = list(plan.reconciles)
     reclass_targets: list[tuple[int, dict[str, Any]]] = []
     for r_idx, rec_item in enumerate(enriched_reconciles):
         patch_items = (rec_item.get("metadata_patch") or {}).get("items") or []
+        upgraded_store_name = str(rec_item.get("new_store_name") or "").strip()
         target_exp = existing_by_id.get(str(rec_item.get("target_expense_id") or ""))
-        if patch_items and target_exp and not target_exp.is_reviewed:
+        if (patch_items or upgraded_store_name) and target_exp and not target_exp.is_reviewed:
             reclass_targets.append((r_idx, {
                 "date": target_exp.date,
-                "store_name": target_exp.store_name,
+                "store_name": upgraded_store_name or target_exp.store_name,
                 "amount": float(target_exp.amount),
                 "currency": "TWD",
                 "paid_by": target_exp.paid_by,
                 "paid_for": getattr(target_exp, "paid_for", "Both") or "Both",
                 "is_reviewed": False,
                 "is_duplicate": bool(getattr(target_exp, "is_duplicate", False)),
-                "metadata": {**target_exp.metadata, "items": patch_items},
+                "metadata": {**target_exp.metadata, "items": patch_items or target_exp.metadata.get("items") or []},
             }))
     if reclass_targets:
         reclassified = classify_transactions(

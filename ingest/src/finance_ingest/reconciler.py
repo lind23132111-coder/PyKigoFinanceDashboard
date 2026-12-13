@@ -80,6 +80,29 @@ TW_TRAILING_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 NON_MERGEABLE_FEE_RE = re.compile(r"(國外交易服務費|國外交易手續費|循環利息|違約金|回饋|利息)")
+GENERIC_PLACEHOLDER_RE = re.compile(
+    r"^(?:滙豐刷卡消費|匯豐刷卡消費|渣打活存支出|渣打網銀轉帳|line\s*pay|藍新|街口支付|全支付|綠界|ecpay)[\s\-－＊*]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_generic_store_name(name: str | None) -> bool:
+    s = (name or "").strip()
+    if not s:
+        return True
+    return bool(GENERIC_PLACEHOLDER_RE.match(s))
+
+
+def _maybe_upgrade_store_name(existing_name: str, incoming_name: str) -> str | None:
+    """Upgrade a generic placeholder store name when a later source supplies a concrete merchant name."""
+    if not _is_generic_store_name(existing_name):
+        return None
+    candidate = (incoming_name or "").strip()
+    if not candidate or _is_generic_store_name(candidate):
+        return None
+    if len(candidate) < 2 or candidate.endswith(("－", "-", "＊", "*")):
+        return None
+    return candidate
 
 
 def _canonicalize_tw_merchant(name: str, aliases: dict[str, str]) -> str:
@@ -294,18 +317,48 @@ def reconcile_source(
                 require_bank=tx.bank,
                 aliases=aliases,
             )
+            if not hit and not _is_generic_store_name(tx.store_name):
+                # Secondary named alert (e.g. HSBC installment notice) or SC transfer memo arriving
+                # after a generic placeholder ("滙豐刷卡消費" / "渣打活存支出") upgrades in-place.
+                generic_pool = [
+                    e
+                    for e in same_owner
+                    if not e.is_reviewed
+                    and _is_generic_store_name(e.store_name)
+                    and e.reconciliation_status in ("provisional", "statement_only", "reconciled")
+                ]
+                hit = _find_best_candidate(
+                    tx, generic_pool, consumed_ids,
+                    max_days=2,
+                    allow_fx=False,
+                    min_similarity=0.0,
+                    require_bank=tx.bank,
+                    aliases=aliases,
+                )
             if hit:
                 target, _ = hit
                 consumed_ids.add(target.id)
-                plan.reconciles.append({
+                upgraded_name = _maybe_upgrade_store_name(target.store_name, tx.store_name)
+                new_status = (
+                    "reconciled"
+                    if tx.source_type == "bank_tx" and target.reconciliation_status == "statement_only"
+                    else target.reconciliation_status
+                )
+                rec_entry: dict[str, Any] = {
                     "source_fingerprint": fp,
                     "source_type": tx.source_type,
                     "target_expense_id": target.id,
                     "new_amount": None,
                     "einvoice_id": None,
-                    "new_status": target.reconciliation_status,
-                    "metadata_patch": {"reconciled_sources": target.metadata.get("reconciled_sources", []) + [{"type": tx.source_type, "amount": float(tx.amount)}]},
-                })
+                    "new_status": new_status,
+                    "metadata_patch": {
+                        "reconciled_sources": target.metadata.get("reconciled_sources", [])
+                        + [{"type": tx.source_type, "amount": float(tx.amount), "store_name": tx.store_name}]
+                    },
+                }
+                if upgraded_name:
+                    rec_entry["new_store_name"] = upgraded_name
+                plan.reconciles.append(rec_entry)
                 continue
 
             dup = _find_weak_duplicate(tx, same_owner, consumed_ids)
@@ -398,7 +451,7 @@ def reconcile_source(
                         "metadata": {**meta, "fx_adjustment_for_id": target.id},
                     })
                 else:
-                    plan.reconciles.append({
+                    rec_entry = {
                         "source_fingerprint": fp,
                         "source_type": tx.source_type,
                         "target_expense_id": target.id,
@@ -406,7 +459,11 @@ def reconcile_source(
                         "einvoice_id": None,
                         "new_status": "reconciled",
                         "metadata_patch": patch,
-                    })
+                    }
+                    upgraded_name = _maybe_upgrade_store_name(target.store_name, tx.store_name)
+                    if upgraded_name:
+                        rec_entry["new_store_name"] = upgraded_name
+                    plan.reconciles.append(rec_entry)
                 continue
 
             dup = _find_weak_duplicate(tx, same_owner, consumed_ids)
@@ -499,7 +556,7 @@ def reconcile_source(
             if hit:
                 target, _ = hit
                 consumed_ids.add(target.id)
-                plan.reconciles.append({
+                rec_entry = {
                     "source_fingerprint": fp,
                     "source_type": tx.source_type,
                     "target_expense_id": target.id,
@@ -514,7 +571,11 @@ def reconcile_source(
                             {"type": "mof_einvoice", "einvoice_id": tx.einvoice_id}
                         ],
                     },
-                })
+                }
+                upgraded_name = _maybe_upgrade_store_name(target.store_name, tx.store_name)
+                if upgraded_name:
+                    rec_entry["new_store_name"] = upgraded_name
+                plan.reconciles.append(rec_entry)
                 continue
 
             # Soft-check partner's expenses (e.g. Kigo swiped card, PY scanned carrier) -> flag DUP
