@@ -8,6 +8,7 @@ import {
     ChevronDown,
     ChevronUp,
     Clock,
+    CreditCard,
     Edit3,
     Home,
     Layers,
@@ -51,6 +52,7 @@ const GROUP_LABELS: Record<RecurringBillGroup, string> = {
     housing_transfer: "房屋／房貸專戶",
     living: "常態生活固定",
     installment: "有期限分期",
+    card_funding: "卡費分筆／帳戶調撥",
 };
 
 function fmtTwd(n: number): string {
@@ -188,6 +190,13 @@ export function RecurringBillsPanel({
         const monthly = getMonthlyAmortizedAmount(Number(bill.expected_amount || 0), bill.cadence);
         const dueState = getBillDueState(bill);
         const isBusy = busyId === bill.id;
+        const meta = (bill.metadata || {}) as Record<string, any>;
+        const cpAcct = typeof meta.counterparty_account === "string" ? meta.counterparty_account : null;
+        const payers = Array.isArray(meta.payers) ? (meta.payers as string[]) : [];
+        const monthlyBreakdown = Array.isArray(meta.monthly_breakdown)
+            ? (meta.monthly_breakdown as Array<{ month: string; total: number; tx_count: number; owners: string[] }>)
+            : [];
+        const multiTrancheMonths = monthlyBreakdown.filter((m) => m.tx_count > 1);
 
         return (
             <div
@@ -224,6 +233,24 @@ export function RecurringBillsPanel({
                                 {bill.payment_method}
                             </span>
                         )}
+                        {cpAcct && (
+                            <span
+                                title="依標準化收款帳號跨人／跨出款銀行按月聚合"
+                                className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-50 text-teal-700 border border-teal-200"
+                            >
+                                收款 {cpAcct.replace(":*", "-*")}
+                            </span>
+                        )}
+                        {payers.length > 1 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                跨人聚合：{payers.join("・")}
+                            </span>
+                        )}
+                        {bill.bill_group === "card_funding" && mode === "candidate" && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                                卡費調撥（不重複計消費）
+                            </span>
+                        )}
                         {dueState === "overdue" && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-700">
                                 <AlertTriangle className="w-3 h-3" />
@@ -243,6 +270,11 @@ export function RecurringBillsPanel({
                             <span>已觀測 {bill.observed_count} 期{bill.median_gap_days ? `（平均每 ${bill.median_gap_days} 天）` : ""}</span>
                         )}
                         {bill.last_seen_date && <span>上次：{bill.last_seen_date}</span>}
+                        {multiTrancheMonths.length > 0 && (
+                            <span className="text-teal-700 font-bold">
+                                含 {multiTrancheMonths.length} 個月分筆／多人合計（最近 {multiTrancheMonths[multiTrancheMonths.length - 1].month}：{multiTrancheMonths[multiTrancheMonths.length - 1].tx_count} 筆合計 {fmtTwd(multiTrancheMonths[multiTrancheMonths.length - 1].total)}）
+                            </span>
+                        )}
                         {bill.next_expected_date && mode !== "inactive" && (
                             <span className={cn(dueState === "overdue" ? "text-rose-600 font-bold" : "")}>
                                 下期預估：{bill.next_expected_date}
@@ -533,6 +565,29 @@ export function RecurringBillsPanel({
                     </div>
                     <div className="space-y-3">
                         {grouped.installments.map((b) => renderBillCard(b, "active"))}
+                    </div>
+                </section>
+            )}
+
+            {/* Credit Card Multi-Tranche Funding & Account Transfers (Isolated from living spend) */}
+            {grouped.cardFunding.length > 0 && (
+                <section className="bg-sky-50/40 border border-sky-100 rounded-3xl p-6 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                            <CreditCard className="w-5 h-5 text-sky-600" />
+                            <h2 className="text-lg font-black text-sky-950">
+                                卡費分筆繳納與帳戶調撥（按收款帳號月聚合）
+                            </h2>
+                            <span className="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-700 text-[11px] font-black">
+                                獨立追蹤・不重複計入消費
+                            </span>
+                        </div>
+                        <span className="text-sm font-black text-sky-700 tabular-nums">
+                            參考月流量 {fmtTwd(summary.cardFundingMonthlyTotal)} / 月
+                        </span>
+                    </div>
+                    <div className="space-y-3">
+                        {grouped.cardFunding.map((b) => renderBillCard(b, "active"))}
                     </div>
                 </section>
             )}

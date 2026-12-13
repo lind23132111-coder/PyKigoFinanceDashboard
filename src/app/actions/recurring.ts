@@ -8,7 +8,7 @@ import type {
     RecurringCadence,
 } from "@/types/expenses";
 
-const VALID_GROUPS = new Set<RecurringBillGroup>(["housing_transfer", "living", "installment"]);
+const VALID_GROUPS = new Set<RecurringBillGroup>(["housing_transfer", "living", "installment", "card_funding"]);
 const VALID_CADENCES = new Set<RecurringCadence>(["monthly", "bimonthly", "quarterly", "semiannual", "annual"]);
 const VALID_STATUSES = new Set<RecurringBillStatus>(["candidate", "confirmed", "paused", "dismissed"]);
 const VALID_OWNERS = new Set(["Kigo", "PY", "Both"]);

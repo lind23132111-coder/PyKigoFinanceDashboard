@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from finance_ingest.reconciler import _canonicalize_tw_merchant
 
-BillGroup = Literal["housing_transfer", "living", "installment"]
+BillGroup = Literal["housing_transfer", "living", "installment", "card_funding"]
 Cadence = Literal["monthly", "bimonthly", "quarterly", "semiannual", "annual"]
 
 CADENCE_MONTHS: dict[Cadence, int] = {
@@ -57,6 +57,42 @@ NOISE_MERCHANT_RE = re.compile(
 )
 
 PLAIN_OWN_TRANSFER_MEMO_RE = re.compile(r"^(?:台新|大戶|轉匯豐|轉台新|轉大戶\d*|溫馨提醒|渣打網銀轉帳)$")
+ONE_OFF_TRANSFER_RE = re.compile(r"(頭期|訂金|尾款|裝潢|工程|搬家|律師|買相機)")
+CARD_FUNDING_MEMO_RE = re.compile(r"(卡費|信用卡|轉匯豐|轉台新|轉大戶|借台新|^台新$|^大戶$|^台$)")
+CHILDCARE_MEMO_RE = re.compile(r"(學費|托嬰|幼兒園|保母)")
+HOA_MEMO_RE = re.compile(r"(管理費|管理委員會)")
+HOUSING_MEMO_RE = re.compile(r"(房貸|房子)")
+
+
+def normalize_counterparty_account(raw: str | None) -> str:
+    """Normalize bank counterparty account into canonical `bank:*tail4` (never persists full digits).
+
+    Handles:
+    - Masked bank:acct (`822:00000*****1111`, `822-00000●●●●●1111`, `822:00000XXXX1111`)
+    - Unmasked bank:acct (`822:00000123451111`)
+    - Unseparated 13+ digit bank+account (`81200000000002222` from DAWHO `轉入帳號`)
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m_bank = re.match(r"^\s*(\d{3})\s*[-:]\s*(.+)$", s)
+    if m_bank:
+        bank = m_bank.group(1)
+        rest = m_bank.group(2)
+        digits = re.sub(r"\D+", "", rest)
+        if not digits:
+            return ""
+        tail = digits[-4:] if len(digits) >= 4 else digits
+        return f"{bank}:*{tail}"
+    digits = re.sub(r"\D+", "", s)
+    if len(digits) >= 13:
+        bank = digits[:3]
+        acct_digits = digits[3:]
+        tail = acct_digits[-4:] if len(acct_digits) >= 4 else acct_digits
+        return f"{bank}:*{tail}"
+    if len(digits) >= 4:
+        return f"acct:*{digits[-4:]}"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -264,6 +300,170 @@ def _infer_cadence(dates_sorted: list[date], forced: Cadence | None, is_known_an
     return None, round(med, 1), len(uniq)
 
 
+def _pick_account_label(
+    acct_key: str,
+    memos: list[str],
+    bill_group: BillGroup,
+    role: str,
+) -> str:
+    """Choose a clean human-readable label for a counterparty-account recurring stream."""
+    acct_badge = acct_key.replace(":*", "-*")
+    if role == "housing":
+        preferred = [m for m in memos if HOUSING_MEMO_RE.search(m)]
+        base = max(preferred, key=len) if preferred else "房貸／房屋專戶"
+        return f"{base} ({acct_badge})"
+    if role == "childcare":
+        preferred = [m for m in memos if CHILDCARE_MEMO_RE.search(m)]
+        base = preferred[-1] if preferred else "托嬰／學費轉帳"
+        return f"{base} ({acct_badge})"
+    if role == "hoa":
+        return f"社區管理費 ({acct_badge})"
+    if role == "card_funding":
+        preferred = [m for m in memos if "卡費" in m or "信用卡" in m]
+        if not preferred:
+            preferred = [m for m in memos if len(m) >= 2]
+        base = preferred[-1] if preferred else "卡費／帳戶調撥"
+        return f"{base} ({acct_badge})"
+    base = memos[-1][:20] if memos else "定期轉帳"
+    return f"{base} ({acct_badge})"
+
+
+def _detect_counterparty_account_bills(
+    transfer_events: list[RecurringEvent],
+) -> list[DetectedBill]:
+    """Aggregate transfer events across owners & source banks by normalized counterparty account, summing per month."""
+    by_acct: dict[str, list[RecurringEvent]] = defaultdict(list)
+    for ev in transfer_events:
+        acct_key = normalize_counterparty_account(ev.counterparty_account)
+        if acct_key and ev.amount > 0:
+            by_acct[acct_key].append(ev)
+
+    detected: list[DetectedBill] = []
+    for acct_key, raw_evs in sorted(by_acct.items()):
+        # Drop explicit one-off lump-sum / renovation / downpayment transfers inside the bucket
+        evs = [
+            e
+            for e in raw_evs
+            if not ONE_OFF_TRANSFER_RE.search(e.merchant or "")
+            and not ONE_OFF_TRANSFER_RE.search(e.counterparty_name or "")
+        ]
+        if not evs:
+            continue
+
+        all_memos = [(e.merchant or "").strip() for e in evs if (e.merchant or "").strip()]
+        all_cp_names = [(e.counterparty_name or "").strip() for e in evs if (e.counterparty_name or "").strip()]
+        combined_text = " ".join(all_memos + all_cp_names)
+
+        # Classify semantic role of this recipient account
+        bill_group: BillGroup
+        role: str
+        is_known = True
+        forced_cadence: Cadence | None = "monthly"
+
+        if HOUSING_MEMO_RE.search(combined_text):
+            bill_group, role = "housing_transfer", "housing"
+        elif CHILDCARE_MEMO_RE.search(combined_text):
+            bill_group, role = "living", "childcare"
+        elif HOA_MEMO_RE.search(combined_text):
+            bill_group, role, forced_cadence = "living", "hoa", None
+        elif CARD_FUNDING_MEMO_RE.search(combined_text):
+            bill_group, role = "card_funding", "card_funding"
+        else:
+            bill_group, role, is_known, forced_cadence = "living", "generic_transfer", False, None
+
+        # Preserve all genuine transfer tranches (including same-day split tranches of identical amount)
+        unique_evs = sorted(evs, key=lambda x: (x.date, x.owner))
+
+        by_month: dict[str, list[RecurringEvent]] = defaultdict(list)
+        for e in unique_evs:
+            by_month[e.date[:7]].append(e)
+
+        months_sorted = sorted(by_month.keys())
+        monthly_totals: list[Decimal] = []
+        monthly_anchor_dates: list[date] = []
+        monthly_breakdown: list[dict[str, Any]] = []
+
+        for ym in months_sorted:
+            m_evs = by_month[ym]
+            m_sum = sum((e.amount for e in m_evs), Decimal("0"))
+            monthly_totals.append(m_sum)
+            last_dt = max(date.fromisoformat(e.date) for e in m_evs)
+            monthly_anchor_dates.append(last_dt)
+            monthly_breakdown.append(
+                {
+                    "month": ym,
+                    "total": float(m_sum),
+                    "tx_count": len(m_evs),
+                    "owners": sorted({e.owner for e in m_evs}),
+                }
+            )
+
+        cadence, med_gap, n_cycles = _infer_cadence(monthly_anchor_dates, forced_cadence, False)
+        if not cadence:
+            continue
+        # Monthly-forced domains (housing/childcare/card_funding) stay monthly even if one month was paid elsewhere
+        if forced_cadence == "monthly" and cadence == "bimonthly" and (med_gap is None or med_gap < 75):
+            cadence = "monthly"
+
+        amts = [float(t) for t in monthly_totals if t > 0]
+        if not amts:
+            continue
+        avg_amt = statistics.mean(amts)
+        med_amt = Decimal(str(round(statistics.median(amts), 2)))
+        cv = (statistics.stdev(amts) / avg_amt) if len(amts) >= 2 and avg_amt > 0 else 0.0
+
+        if not is_known:
+            if n_cycles < 3 or cv > 0.20:
+                continue
+        elif role != "hoa" and n_cycles < 2:
+            continue
+
+        payers = sorted({e.owner for e in unique_evs if e.owner in ("Kigo", "PY")})
+        owner_val = "Both" if len(payers) > 1 else (payers[0] if payers else "Both")
+        sources_sorted = sorted({e.source for e in unique_evs})
+        pay_methods = " / ".join(SOURCE_LABELS.get(s, s) for s in sources_sorted)
+
+        anchor_day = int(round(statistics.median([d.day for d in monthly_anchor_dates])))
+        last_ev_date = max(e.date for e in unique_evs)
+        first_ev_date = min(e.date for e in unique_evs)
+        next_exp = compute_next_expected_date(last_ev_date, cadence)
+        cat_id = next((e.category_id for e in reversed(unique_evs) if e.category_id), None)
+        ckey = f"acct::{bill_group}::{acct_key}"
+
+        detected.append(
+            DetectedBill(
+                fingerprint=_make_fingerprint("acct", ckey),
+                name=_pick_account_label(acct_key, all_memos, bill_group, role),
+                owner=owner_val,
+                bill_group=bill_group,
+                cadence=cadence,
+                expected_amount=med_amt,
+                amount_min=Decimal(str(round(min(amts), 2))),
+                amount_max=Decimal(str(round(max(amts), 2))),
+                amount_cv=round(cv, 3),
+                payment_method=pay_methods,
+                anchor_day=max(1, min(31, anchor_day)),
+                observed_count=n_cycles,
+                median_gap_days=med_gap,
+                first_seen_date=first_ev_date,
+                last_seen_date=last_ev_date,
+                next_expected_date=next_exp,
+                end_date=None,
+                category_id=cat_id,
+                metadata={
+                    "canonical_key": ckey,
+                    "counterparty_account": acct_key,
+                    "payers": payers,
+                    "source_types": sources_sorted,
+                    "aggregation_mode": "counterparty_account_monthly_sum",
+                    "monthly_breakdown": monthly_breakdown[-6:],
+                },
+            )
+        )
+
+    return detected
+
+
 def detect_recurring_bills(
     events: list[RecurringEvent],
     *,
@@ -271,16 +471,25 @@ def detect_recurring_bills(
 ) -> list[DetectedBill]:
     """Group historical events, infer billing cadences, and return clean recurring bill candidates."""
     _ = as_of_date or date.today()
-    grouped: dict[tuple[str, str], list[tuple[RecurringEvent, str, BillGroup, bool, Cadence | None]]] = defaultdict(list)
+    acct_transfer_events: list[RecurringEvent] = []
+    other_events: list[RecurringEvent] = []
 
     for ev in events:
+        if ev.source in ("sc_transfer_tx", "sinopac_dawho_tx") and normalize_counterparty_account(ev.counterparty_account):
+            acct_transfer_events.append(ev)
+        else:
+            other_events.append(ev)
+
+    detected: list[DetectedBill] = _detect_counterparty_account_bills(acct_transfer_events)
+
+    grouped: dict[tuple[str, str], list[tuple[RecurringEvent, str, BillGroup, bool, Cadence | None]]] = defaultdict(list)
+
+    for ev in other_events:
         classified = _classify_event_key(ev)
         if not classified:
             continue
         ckey, display_name, group, is_known, forced = classified
         grouped[(ev.owner, ckey)].append((ev, display_name, group, is_known, forced))
-
-    detected: list[DetectedBill] = []
     for (owner, ckey), items in sorted(grouped.items()):
         # Deduplicate overlapping sources on same (date, amount)
         dedup: dict[tuple[str, Decimal], tuple[RecurringEvent, str, BillGroup, bool, Cadence | None]] = {}

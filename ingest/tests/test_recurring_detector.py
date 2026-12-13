@@ -259,3 +259,60 @@ def test_cli_detect_recurring_dry_run_and_upsert():
         assert len(upserted_payload) == 1
         assert upserted_payload[0]["name"] == "YouTube Premium"
         assert upserted_payload[0]["status"] == "candidate"
+
+
+def test_aggregates_transfers_by_counterparty_account_across_owners_and_sums_monthly():
+    events = [
+        # 1. Shared mortgage account paid by BOTH Kigo & PY in the same month (masked SC + unmasked DAWHO + unseparated DAWHO)
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範房貸", "2026-01-10", Decimal("46000"), counterparty_account="822:00000*****1111"),
+        RecurringEvent("PY", "sinopac_dawho_tx", "轉中信", "2026-01-15", Decimal("46000"), counterparty_account="822:00000999991111"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範房貸", "2026-02-10", Decimal("46000"), counterparty_account="822:00000*****1111"),
+        RecurringEvent("PY", "sinopac_dawho_tx", "房貸", "2026-02-14", Decimal("46000"), counterparty_account="82200000999991111"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範房貸", "2026-03-10", Decimal("46000"), counterparty_account="822:00000*****1111"),
+        RecurringEvent("PY", "sc_transfer_tx", "轉中信房貸", "2026-03-14", Decimal("40000"), counterparty_account="822:00000*****1111"),
+        # 2. Tuition account paid across two tranches in May and across different memos/owners
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範學費", "2026-04-02", Decimal("16000"), counterparty_account="007:00000*****2222"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範幼兒園名", "2026-05-04", Decimal("16000"), counterparty_account="007:00000*****2222"),
+        RecurringEvent("PY", "sinopac_dawho_tx", "示範學費", "2026-05-25", Decimal("16000"), counterparty_account="00700000999992222"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範學費", "2026-06-05", Decimal("32000"), counterparty_account="007:00000*****2222"),
+        # 3. Multi-tranche credit card funding account (including two identical-amount same-day tranches) -> isolated into card_funding
+        RecurringEvent("Kigo", "sc_transfer_tx", "台新卡費", "2026-08-20", Decimal("25000"), counterparty_account="812:00000*****3333"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "台新卡費", "2026-08-20", Decimal("25000"), counterparty_account="812:00000*****3333"),
+        RecurringEvent("PY", "sinopac_dawho_tx", "台新", "2026-09-22", Decimal("50000"), counterparty_account="81200000999993333"),
+        # 4. One-off renovation/downpayment account -> MUST still be excluded
+        RecurringEvent("PY", "sinopac_dawho_tx", "房子頭期1", "2026-05-01", Decimal("300000"), counterparty_account="005:00000*****4444"),
+        RecurringEvent("PY", "sinopac_dawho_tx", "房子頭期2", "2026-06-01", Decimal("300000"), counterparty_account="005:00000*****4444"),
+    ]
+
+    bills = detect_recurring_bills(events, as_of_date=date(2026, 12, 13))
+
+    # Mortgage: merged into 1 single Both housing_transfer bill with monthly summed median = 92,000 and NO unmasked digits persisted
+    housing = [b for b in bills if b.bill_group == "housing_transfer"]
+    assert len(housing) == 1
+    assert housing[0].owner == "Both"
+    assert housing[0].observed_count == 3
+    assert housing[0].expected_amount == Decimal("92000")
+    assert housing[0].metadata["counterparty_account"] == "822:*1111"
+    assert "99999" not in str(housing[0].metadata.get("canonical_key", ""))
+    assert housing[0].metadata["payers"] == ["Kigo", "PY"]
+    assert len(housing[0].metadata["monthly_breakdown"]) == 3
+
+    # Tuition: merged into 1 single Both living bill across memos & tranches (Apr=16k, May=32k, Jun=32k -> median 32k)
+    tuition = [b for b in bills if b.bill_group == "living" and b.metadata.get("counterparty_account") == "007:*2222"]
+    assert len(tuition) == 1
+    assert tuition[0].owner == "Both"
+    assert tuition[0].observed_count == 3
+    assert tuition[0].expected_amount == Decimal("32000")
+    assert tuition[0].metadata["payers"] == ["Kigo", "PY"]
+
+    # Card funding: merged into 1 single Both card_funding bill (Aug=50k, Sep=50k -> median 50k), NOT in living
+    card_bills = [b for b in bills if b.bill_group == "card_funding"]
+    assert len(card_bills) == 1
+    assert card_bills[0].owner == "Both"
+    assert card_bills[0].observed_count == 2
+    assert card_bills[0].expected_amount == Decimal("50000")
+    assert card_bills[0].metadata["counterparty_account"] == "812:*3333"
+    assert not any(b.bill_group == "living" and b.metadata.get("counterparty_account") == "812:*3333" for b in bills)
+
+    # Downpayment account excluded
+    assert not any(b.metadata.get("counterparty_account") == "005:*4444" for b in bills)

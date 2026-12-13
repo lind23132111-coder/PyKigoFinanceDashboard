@@ -97,4 +97,19 @@ describe("recurring-helpers", () => {
         assert.equal(grouped.installments.length, 1);
         assert.equal(grouped.inactive.length, 2);
     });
+
+    it("isolates card_funding into its own group and excludes it from livingMonthlyTotal", () => {
+        const bills: RecurringBill[] = [
+            makeBill({ id: "l1", bill_group: "living", cadence: "monthly", expected_amount: 14000, status: "confirmed" }),
+            makeBill({ id: "cf1", bill_group: "card_funding", cadence: "monthly", expected_amount: 80000, status: "confirmed" }),
+        ];
+
+        const summary = summarizeRecurringBills(bills, "2026-12-13");
+        assert.equal(summary.livingMonthlyTotal, 14000);
+        assert.equal(summary.cardFundingMonthlyTotal, 80000);
+
+        const grouped = groupRecurringBillsForDisplay(bills);
+        assert.equal(grouped.cardFunding.length, 1);
+        assert.equal(grouped.livingByCadence.monthly.length, 1);
+    });
 });

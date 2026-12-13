@@ -68,6 +68,7 @@ export interface RecurringBillsSummary {
     livingMonthlyTotal: number;
     housingMonthlyTotal: number;
     installmentMonthlyTotal: number;
+    cardFundingMonthlyTotal: number;
     confirmedCount: number;
     candidateCount: number;
     overdueCount: number;
@@ -80,6 +81,7 @@ export function summarizeRecurringBills(
     let livingMonthlyTotal = 0;
     let housingMonthlyTotal = 0;
     let installmentMonthlyTotal = 0;
+    let cardFundingMonthlyTotal = 0;
     let confirmedCount = 0;
     let candidateCount = 0;
     let overdueCount = 0;
@@ -98,6 +100,8 @@ export function summarizeRecurringBills(
             housingMonthlyTotal += monthly;
         } else if (bill.bill_group === "installment") {
             installmentMonthlyTotal += monthly;
+        } else if (bill.bill_group === "card_funding") {
+            cardFundingMonthlyTotal += monthly;
         } else {
             livingMonthlyTotal += monthly;
         }
@@ -110,6 +114,7 @@ export function summarizeRecurringBills(
         livingMonthlyTotal,
         housingMonthlyTotal,
         installmentMonthlyTotal,
+        cardFundingMonthlyTotal,
         confirmedCount,
         candidateCount,
         overdueCount,
@@ -121,6 +126,7 @@ export interface GroupedRecurringBills {
     housingTransfers: RecurringBill[];
     livingByCadence: Record<RecurringCadence, RecurringBill[]>;
     installments: RecurringBill[];
+    cardFunding: RecurringBill[];
     inactive: RecurringBill[];
 }
 
@@ -135,6 +141,7 @@ export function groupRecurringBillsForDisplay(bills: RecurringBill[]): GroupedRe
         annual: [],
     };
     const installments: RecurringBill[] = [];
+    const cardFunding: RecurringBill[] = [];
     const inactive: RecurringBill[] = [];
 
     const sorted = [...bills].sort((a, b) => Number(b.expected_amount || 0) - Number(a.expected_amount || 0));
@@ -148,6 +155,8 @@ export function groupRecurringBillsForDisplay(bills: RecurringBill[]): GroupedRe
             housingTransfers.push(bill);
         } else if (bill.bill_group === "installment") {
             installments.push(bill);
+        } else if (bill.bill_group === "card_funding") {
+            cardFunding.push(bill);
         } else {
             const cad = CADENCE_ORDER.includes(bill.cadence) ? bill.cadence : "monthly";
             livingByCadence[cad].push(bill);
@@ -159,6 +168,7 @@ export function groupRecurringBillsForDisplay(bills: RecurringBill[]): GroupedRe
         housingTransfers,
         livingByCadence,
         installments,
+        cardFunding,
         inactive,
     };
 }

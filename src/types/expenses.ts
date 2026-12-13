@@ -114,7 +114,7 @@ export interface Settlement {
     created_at: string;
 }
 
-export type RecurringBillGroup = 'housing_transfer' | 'living' | 'installment';
+export type RecurringBillGroup = 'housing_transfer' | 'living' | 'installment' | 'card_funding';
 
 export type RecurringCadence = 'monthly' | 'bimonthly' | 'quarterly' | 'semiannual' | 'annual';
 
