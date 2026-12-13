@@ -275,13 +275,17 @@ def test_aggregates_transfers_by_counterparty_account_across_owners_and_sums_mon
         RecurringEvent("Kigo", "sc_transfer_tx", "示範幼兒園名", "2026-05-04", Decimal("16000"), counterparty_account="007:00000*****2222"),
         RecurringEvent("PY", "sinopac_dawho_tx", "示範學費", "2026-05-25", Decimal("16000"), counterparty_account="00700000999992222"),
         RecurringEvent("Kigo", "sc_transfer_tx", "示範學費", "2026-06-05", Decimal("32000"), counterparty_account="007:00000*****2222"),
-        # 3. Multi-tranche credit card funding account (including two identical-amount same-day tranches) -> isolated into card_funding
+        # 3. Credit card funding / payoff account -> MUST be excluded (already counted via CC statements)
         RecurringEvent("Kigo", "sc_transfer_tx", "台新卡費", "2026-08-20", Decimal("25000"), counterparty_account="812:00000*****3333"),
         RecurringEvent("Kigo", "sc_transfer_tx", "台新卡費", "2026-08-20", Decimal("25000"), counterparty_account="812:00000*****3333"),
         RecurringEvent("PY", "sinopac_dawho_tx", "台新", "2026-09-22", Decimal("50000"), counterparty_account="81200000999993333"),
         # 4. One-off renovation/downpayment account -> MUST still be excluded
         RecurringEvent("PY", "sinopac_dawho_tx", "房子頭期1", "2026-05-01", Decimal("300000"), counterparty_account="005:00000*****4444"),
         RecurringEvent("PY", "sinopac_dawho_tx", "房子頭期2", "2026-06-01", Decimal("300000"), counterparty_account="005:00000*****4444"),
+        # 5. Same-day identical-amount split tranches on a tuition/living account -> BOTH summed in monthly total
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範托嬰費", "2026-07-05", Decimal("10000"), counterparty_account="013:00000*****5555"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範托嬰費", "2026-07-05", Decimal("10000"), counterparty_account="013:00000*****5555"),
+        RecurringEvent("Kigo", "sc_transfer_tx", "示範托嬰費", "2026-08-05", Decimal("20000"), counterparty_account="013:00000*****5555"),
     ]
 
     bills = detect_recurring_bills(events, as_of_date=date(2026, 12, 13))
@@ -305,14 +309,15 @@ def test_aggregates_transfers_by_counterparty_account_across_owners_and_sums_mon
     assert tuition[0].expected_amount == Decimal("32000")
     assert tuition[0].metadata["payers"] == ["Kigo", "PY"]
 
-    # Card funding: merged into 1 single Both card_funding bill (Aug=50k, Sep=50k -> median 50k), NOT in living
-    card_bills = [b for b in bills if b.bill_group == "card_funding"]
-    assert len(card_bills) == 1
-    assert card_bills[0].owner == "Both"
-    assert card_bills[0].observed_count == 2
-    assert card_bills[0].expected_amount == Decimal("50000")
-    assert card_bills[0].metadata["counterparty_account"] == "812:*3333"
-    assert not any(b.bill_group == "living" and b.metadata.get("counterparty_account") == "812:*3333" for b in bills)
+    # Same-day identical-amount split tranches (10k + 10k = 20k in Jul, 20k in Aug -> median 20k)
+    split_day = [b for b in bills if b.bill_group == "living" and b.metadata.get("counterparty_account") == "013:*5555"]
+    assert len(split_day) == 1
+    assert split_day[0].observed_count == 2
+    assert split_day[0].expected_amount == Decimal("20000")
+
+    # Credit card funding/payoff account MUST be completely excluded (no double-counting with CC statements)
+    assert not any(b.bill_group == "card_funding" for b in bills)
+    assert not any(b.metadata.get("counterparty_account") == "812:*3333" for b in bills)
 
     # Downpayment account excluded
     assert not any(b.metadata.get("counterparty_account") == "005:*4444" for b in bills)

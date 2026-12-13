@@ -367,7 +367,8 @@ def _detect_counterparty_account_bills(
         elif HOA_MEMO_RE.search(combined_text):
             bill_group, role, forced_cadence = "living", "hoa", None
         elif CARD_FUNDING_MEMO_RE.search(combined_text):
-            bill_group, role = "card_funding", "card_funding"
+            # Credit card payoffs & liquidity shuffles are liability offsets (card spend is already in CC statements)
+            continue
         else:
             bill_group, role, is_known, forced_cadence = "living", "generic_transfer", False, None
 
