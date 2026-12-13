@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo, useDeferredValue, memo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useDeferredValue, useRef, memo } from 'react';
 import {
     Receipt,
     Trash2,
@@ -480,6 +480,8 @@ export function AllExpensesModal({
     const [search, setSearch] = useState("");
     const deferredSearch = useDeferredValue(search);
     const [visibleCount, setVisibleCount] = useState(30);
+    const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+    const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
     const [startDate, setStartDate] = useState(initialStartDate || "");
     const [endDate, setEndDate] = useState(initialEndDate || "");
     const [sortBy] = useState<'date' | 'updated_at'>('date');
@@ -646,6 +648,29 @@ export function AllExpensesModal({
     const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
     const remainingCount = Math.max(0, filtered.length - visibleItems.length);
 
+    // Infinite Scroll with 600px lookahead pre-rendering before user reaches bottom
+    useEffect(() => {
+        if (remainingCount <= 0) return;
+        const root = scrollContainerRef.current;
+        const sentinel = loadMoreSentinelRef.current;
+        if (!sentinel || typeof IntersectionObserver === "undefined") return;
+
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries.some((entry) => entry.isIntersecting)) {
+                    setVisibleCount((c) => Math.min(filtered.length, c + 30));
+                }
+            },
+            {
+                root,
+                rootMargin: "0px 0px 600px 0px",
+                threshold: 0,
+            }
+        );
+        observer.observe(sentinel);
+        return () => observer.disconnect();
+    }, [remainingCount, filtered.length]);
+
     return (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xl z-[100] flex items-center justify-center p-0 md:p-8 animate-in fade-in duration-300">
             <div className="bg-white/95 backdrop-blur-2xl w-full max-w-7xl h-full md:h-[90vh] rounded-none md:rounded-[3rem] shadow-2xl border border-white/20 flex flex-col overflow-hidden relative">
@@ -759,7 +784,7 @@ export function AllExpensesModal({
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-8 bg-gray-50/30 pb-32">
+                <div ref={scrollContainerRef} className="flex-1 overflow-y-auto p-8 bg-gray-50/30 pb-32">
                     {isLoading ? (
                         <div className="h-full flex flex-col items-center justify-center text-gray-400 gap-4">
                             <div className="w-12 h-12 border-4 border-indigo-100 border-t-indigo-600 rounded-full animate-spin" />
@@ -791,10 +816,10 @@ export function AllExpensesModal({
                                 ))}
                             </div>
                             {remainingCount > 0 && (
-                                <div className="mt-6 flex justify-center">
+                                <div ref={loadMoreSentinelRef} className="mt-6 flex justify-center py-2">
                                     <button
                                         type="button"
-                                        onClick={() => setVisibleCount(c => c + 30)}
+                                        onClick={() => setVisibleCount(c => Math.min(filtered.length, c + 30))}
                                         className="px-6 py-3 rounded-2xl bg-white hover:bg-indigo-50 border border-gray-200 text-xs font-black text-indigo-600 shadow-sm transition-all"
                                     >
                                         載入更多（剩餘 {remainingCount} 筆，目前已顯示 {visibleItems.length}/{filtered.length}）
