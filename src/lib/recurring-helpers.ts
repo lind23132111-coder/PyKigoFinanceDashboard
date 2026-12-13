@@ -64,11 +64,64 @@ export function getBillDueState(
     return "upcoming";
 }
 
+export interface BillYtdMetrics {
+    ytdYear: number;
+    ytdTotal: number;
+    ytdMonthlyAvg: number;
+    ytdCount: number | null;
+    isActualYtd: boolean;
+}
+
+export function getBillYtdMetrics(
+    bill: Pick<RecurringBill, "expected_amount" | "cadence" | "metadata">,
+    todayIso?: string
+): BillYtdMetrics {
+    const today = todayIso || new Date().toISOString().slice(0, 10);
+    const [yearNum, monthNum] = today.slice(0, 7).split("-").map(Number);
+    const currentYear = Number.isFinite(yearNum) ? yearNum : new Date().getFullYear();
+    const elapsedMonths = Math.max(1, Math.min(12, Number.isFinite(monthNum) ? monthNum : 12));
+
+    const meta = (bill.metadata || {}) as Record<string, unknown>;
+    const metaYear = Number(meta.ytd_year);
+    const metaTotal = Number(meta.ytd_total);
+    const metaCount = meta.ytd_count !== undefined && meta.ytd_count !== null ? Number(meta.ytd_count) : null;
+
+    if (metaYear === currentYear && Number.isFinite(metaTotal) && metaTotal >= 0) {
+        const ytdTotal = Math.round(metaTotal);
+        return {
+            ytdYear: currentYear,
+            ytdTotal,
+            ytdMonthlyAvg: Math.round(ytdTotal / elapsedMonths),
+            ytdCount: Number.isFinite(metaCount as number) ? metaCount : null,
+            isActualYtd: true,
+        };
+    }
+
+    const monthly = getMonthlyAmortizedAmount(Number(bill.expected_amount || 0), bill.cadence);
+    const fallbackTotal =
+        bill.cadence === "annual"
+            ? Math.round(Math.max(0, Number(bill.expected_amount || 0)))
+            : monthly * elapsedMonths;
+    return {
+        ytdYear: currentYear,
+        ytdTotal: fallbackTotal,
+        ytdMonthlyAvg: monthly,
+        ytdCount: null,
+        isActualYtd: false,
+    };
+}
+
 export interface RecurringBillsSummary {
     livingMonthlyTotal: number;
     housingMonthlyTotal: number;
     installmentMonthlyTotal: number;
     cardFundingMonthlyTotal: number;
+    livingYtdTotal: number;
+    housingYtdTotal: number;
+    installmentYtdTotal: number;
+    livingMonthlyAvg: number;
+    housingMonthlyAvg: number;
+    installmentMonthlyAvg: number;
     confirmedCount: number;
     candidateCount: number;
     overdueCount: number;
@@ -82,6 +135,12 @@ export function summarizeRecurringBills(
     let housingMonthlyTotal = 0;
     let installmentMonthlyTotal = 0;
     let cardFundingMonthlyTotal = 0;
+    let livingYtdTotal = 0;
+    let housingYtdTotal = 0;
+    let installmentYtdTotal = 0;
+    let livingMonthlyAvg = 0;
+    let housingMonthlyAvg = 0;
+    let installmentMonthlyAvg = 0;
     let confirmedCount = 0;
     let candidateCount = 0;
     let overdueCount = 0;
@@ -96,14 +155,21 @@ export function summarizeRecurringBills(
         }
         confirmedCount += 1;
         const monthly = getMonthlyAmortizedAmount(Number(bill.expected_amount || 0), bill.cadence);
+        const ytd = getBillYtdMetrics(bill, todayIso);
         if (bill.bill_group === "housing_transfer") {
             housingMonthlyTotal += monthly;
+            housingYtdTotal += ytd.ytdTotal;
+            housingMonthlyAvg += ytd.ytdMonthlyAvg;
         } else if (bill.bill_group === "installment") {
             installmentMonthlyTotal += monthly;
+            installmentYtdTotal += ytd.ytdTotal;
+            installmentMonthlyAvg += ytd.ytdMonthlyAvg;
         } else if (bill.bill_group === "card_funding") {
             cardFundingMonthlyTotal += monthly;
         } else {
             livingMonthlyTotal += monthly;
+            livingYtdTotal += ytd.ytdTotal;
+            livingMonthlyAvg += ytd.ytdMonthlyAvg;
         }
         if (getBillDueState(bill, todayIso) === "overdue") {
             overdueCount += 1;
@@ -115,6 +181,12 @@ export function summarizeRecurringBills(
         housingMonthlyTotal,
         installmentMonthlyTotal,
         cardFundingMonthlyTotal,
+        livingYtdTotal,
+        housingYtdTotal,
+        installmentYtdTotal,
+        livingMonthlyAvg,
+        housingMonthlyAvg,
+        installmentMonthlyAvg,
         confirmedCount,
         candidateCount,
         overdueCount,

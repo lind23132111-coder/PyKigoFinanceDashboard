@@ -328,8 +328,22 @@ def _pick_account_label(
     return f"{base} ({acct_badge})"
 
 
+def _compute_ytd_telemetry(evs: list[RecurringEvent], ref_date: date) -> dict[str, Any]:
+    """Compute exact current-year cumulative spend & count from observed events."""
+    yr_prefix = f"{ref_date.year:04d}-"
+    ytd_evs = [e for e in evs if (e.date or "").startswith(yr_prefix) and e.amount > 0]
+    ytd_total = round(sum(float(e.amount) for e in ytd_evs), 2)
+    return {
+        "ytd_year": ref_date.year,
+        "ytd_total": ytd_total,
+        "ytd_count": len(ytd_evs),
+    }
+
+
 def _detect_counterparty_account_bills(
     transfer_events: list[RecurringEvent],
+    *,
+    ref_date: date,
 ) -> list[DetectedBill]:
     """Aggregate transfer events across owners & source banks by normalized counterparty account, summing per month."""
     by_acct: dict[str, list[RecurringEvent]] = defaultdict(list)
@@ -458,6 +472,7 @@ def _detect_counterparty_account_bills(
                     "source_types": sources_sorted,
                     "aggregation_mode": "counterparty_account_monthly_sum",
                     "monthly_breakdown": monthly_breakdown[-6:],
+                    **_compute_ytd_telemetry(unique_evs, ref_date),
                 },
             )
         )
@@ -471,7 +486,7 @@ def detect_recurring_bills(
     as_of_date: date | None = None,
 ) -> list[DetectedBill]:
     """Group historical events, infer billing cadences, and return clean recurring bill candidates."""
-    _ = as_of_date or date.today()
+    ref_date = as_of_date or date.today()
     acct_transfer_events: list[RecurringEvent] = []
     other_events: list[RecurringEvent] = []
 
@@ -481,7 +496,7 @@ def detect_recurring_bills(
         else:
             other_events.append(ev)
 
-    detected: list[DetectedBill] = _detect_counterparty_account_bills(acct_transfer_events)
+    detected: list[DetectedBill] = _detect_counterparty_account_bills(acct_transfer_events, ref_date=ref_date)
 
     grouped: dict[tuple[str, str], list[tuple[RecurringEvent, str, BillGroup, bool, Cadence | None]]] = defaultdict(list)
 
@@ -571,7 +586,11 @@ def detect_recurring_bills(
                 next_expected_date=next_exp,
                 end_date=end_date,
                 category_id=cat_id,
-                metadata={"canonical_key": ckey, "source_types": sorted({e.source for e in evs})},
+                metadata={
+                    "canonical_key": ckey,
+                    "source_types": sorted({e.source for e in evs}),
+                    **_compute_ytd_telemetry(evs, ref_date),
+                },
             )
         )
 

@@ -30,6 +30,7 @@ import {
     CADENCE_LABELS,
     CADENCE_ORDER,
     getBillDueState,
+    getBillYtdMetrics,
     getMonthlyAmortizedAmount,
     groupRecurringBillsForDisplay,
     summarizeRecurringBills,
@@ -188,6 +189,7 @@ export function RecurringBillsPanel({
 
     const renderBillCard = (bill: RecurringBill, mode: "candidate" | "active" | "inactive") => {
         const monthly = getMonthlyAmortizedAmount(Number(bill.expected_amount || 0), bill.cadence);
+        const ytd = getBillYtdMetrics(bill);
         const dueState = getBillDueState(bill);
         const isBusy = busyId === bill.id;
         const meta = (bill.metadata || {}) as Record<string, any>;
@@ -288,18 +290,29 @@ export function RecurringBillsPanel({
                 </div>
 
                 <div className="flex items-center justify-between md:justify-end gap-4 shrink-0">
-                    <div className="text-left md:text-right">
+                    <div className="text-left md:text-right space-y-0.5">
                         <div className="text-base md:text-lg font-black text-gray-900 tabular-nums">
                             {fmtTwd(Number(bill.expected_amount || 0))}
                             <span className="text-[11px] font-bold text-gray-400 ml-1">
                                 /{CADENCE_LABELS[bill.cadence].replace("每", "")}
                             </span>
                         </div>
-                        {bill.cadence !== "monthly" && (
-                            <div className="text-xs font-bold text-indigo-600 tabular-nums">
-                                月攤提約 {fmtTwd(monthly)}/月
-                            </div>
-                        )}
+                        <div className="text-xs font-bold text-indigo-600 tabular-nums">
+                            月均 {fmtTwd(ytd.ytdMonthlyAvg)}/月
+                            {bill.cadence !== "monthly" && ytd.ytdMonthlyAvg !== monthly && (
+                                <span className="text-[10px] font-medium text-gray-400 ml-1">
+                                    (期攤 {fmtTwd(monthly)})
+                                </span>
+                            )}
+                        </div>
+                        <div className="text-[11px] font-bold text-gray-500 tabular-nums">
+                            {ytd.ytdYear} 累積 {fmtTwd(ytd.ytdTotal)}
+                            {ytd.isActualYtd && ytd.ytdCount !== null && (
+                                <span className="text-[10px] font-medium text-gray-400 ml-1">
+                                    ({ytd.ytdCount} 筆實付)
+                                </span>
+                            )}
+                        </div>
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -393,39 +406,51 @@ export function RecurringBillsPanel({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
                 <div className="bg-white rounded-3xl border border-gray-100 p-6 shadow-sm space-y-2">
                     <div className="flex items-center justify-between text-xs font-black text-gray-400 uppercase tracking-wider">
-                        <span>常態生活固定（月攤提）</span>
+                        <span>常態生活固定（月均）</span>
                         <Repeat className="w-4 h-4 text-indigo-500" />
                     </div>
                     <div className="text-3xl font-black text-gray-900 tabular-nums">
-                        {fmtTwd(summary.livingMonthlyTotal)}
+                        {fmtTwd(summary.livingMonthlyAvg)}
+                        <span className="text-xs font-bold text-gray-400 ml-1">/月</span>
                     </div>
-                    <p className="text-xs font-medium text-gray-400">
-                        含每月＋雙月水電÷2＋每季管理費÷3＋年繳保費÷12
+                    <div className="text-xs font-black text-indigo-600 tabular-nums">
+                        今年累積 {fmtTwd(summary.livingYtdTotal)}
+                    </div>
+                    <p className="text-[11px] font-medium text-gray-400">
+                        含每月＋雙月水電＋季管理費＋年繳保費月均攤提
                     </p>
                 </div>
 
                 <div className="bg-white rounded-3xl border border-indigo-100 p-6 shadow-sm space-y-2">
                     <div className="flex items-center justify-between text-xs font-black text-indigo-500 uppercase tracking-wider">
-                        <span>房屋／房貸專戶（月撥款）</span>
+                        <span>房屋／房貸專戶（月均）</span>
                         <Home className="w-4 h-4 text-indigo-600" />
                     </div>
                     <div className="text-3xl font-black text-indigo-700 tabular-nums">
-                        {fmtTwd(summary.housingMonthlyTotal)}
+                        {fmtTwd(summary.housingMonthlyAvg)}
+                        <span className="text-xs font-bold text-indigo-400 ml-1">/月</span>
                     </div>
-                    <p className="text-xs font-medium text-indigo-400">
+                    <div className="text-xs font-black text-indigo-600 tabular-nums">
+                        今年累積 {fmtTwd(summary.housingYtdTotal)}
+                    </div>
+                    <p className="text-[11px] font-medium text-indigo-400">
                         獨立追蹤，不混入兩人日常消費平分結算
                     </p>
                 </div>
 
                 <div className="bg-white rounded-3xl border border-gray-100 p-6 shadow-sm space-y-2">
                     <div className="flex items-center justify-between text-xs font-black text-gray-400 uppercase tracking-wider">
-                        <span>有期限分期（每月）</span>
+                        <span>有期限分期（月均）</span>
                         <Layers className="w-4 h-4 text-purple-500" />
                     </div>
                     <div className="text-3xl font-black text-gray-900 tabular-nums">
-                        {fmtTwd(summary.installmentMonthlyTotal)}
+                        {fmtTwd(summary.installmentMonthlyAvg)}
+                        <span className="text-xs font-bold text-gray-400 ml-1">/月</span>
                     </div>
-                    <p className="text-xs font-medium text-gray-400">
+                    <div className="text-xs font-black text-purple-600 tabular-nums">
+                        今年累積 {fmtTwd(summary.installmentYtdTotal)}
+                    </div>
+                    <p className="text-[11px] font-medium text-gray-400">
                         綜所稅或大額固定分期，到期後自動歸零
                     </p>
                 </div>

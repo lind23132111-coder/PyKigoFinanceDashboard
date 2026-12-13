@@ -112,4 +112,40 @@ describe("recurring-helpers", () => {
         assert.equal(grouped.cardFunding.length, 1);
         assert.equal(grouped.livingByCadence.monthly.length, 1);
     });
+
+    it("computes YTD cumulative total and monthly average with fallback for manual bills", () => {
+        const bills: RecurringBill[] = [
+            makeBill({
+                id: "h1",
+                bill_group: "housing_transfer",
+                cadence: "monthly",
+                expected_amount: 46000,
+                status: "confirmed",
+                metadata: { ytd_year: 2026, ytd_total: 600000, ytd_count: 12 },
+            }),
+            makeBill({
+                id: "l1",
+                bill_group: "living",
+                cadence: "bimonthly",
+                expected_amount: 3600,
+                status: "confirmed",
+                metadata: { ytd_year: 2026, ytd_total: 24000, ytd_count: 6 },
+            }),
+            // Manual bill without YTD metadata -> falls back to expected_amount * elapsed periods / amortized monthly
+            makeBill({
+                id: "l2",
+                bill_group: "living",
+                cadence: "annual",
+                expected_amount: 12000,
+                status: "confirmed",
+                metadata: {},
+            }),
+        ];
+
+        const summary = summarizeRecurringBills(bills, "2026-12-13");
+        assert.equal(summary.housingYtdTotal, 600000);
+        assert.equal(summary.livingYtdTotal, 36000); // 24000 actual + 12000 annual fallback
+        assert.equal(summary.housingMonthlyAvg, 50000); // 600000 / 12
+        assert.equal(summary.livingMonthlyAvg, 3000); // 24000/12 + 12000/12
+    });
 });

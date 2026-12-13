@@ -300,6 +300,9 @@ def test_aggregates_transfers_by_counterparty_account_across_owners_and_sums_mon
     assert "99999" not in str(housing[0].metadata.get("canonical_key", ""))
     assert housing[0].metadata["payers"] == ["Kigo", "PY"]
     assert len(housing[0].metadata["monthly_breakdown"]) == 3
+    assert housing[0].metadata["ytd_year"] == 2026
+    assert housing[0].metadata["ytd_total"] == 270000.0
+    assert housing[0].metadata["ytd_count"] == 6
 
     # Tuition: merged into 1 single Both living bill across memos & tranches (Apr=16k, May=32k, Jun=32k -> median 32k)
     tuition = [b for b in bills if b.bill_group == "living" and b.metadata.get("counterparty_account") == "007:*2222"]
@@ -308,6 +311,7 @@ def test_aggregates_transfers_by_counterparty_account_across_owners_and_sums_mon
     assert tuition[0].observed_count == 3
     assert tuition[0].expected_amount == Decimal("32000")
     assert tuition[0].metadata["payers"] == ["Kigo", "PY"]
+    assert tuition[0].metadata["ytd_total"] == 80000.0
 
     # Same-day identical-amount split tranches (10k + 10k = 20k in Jul, 20k in Aug -> median 20k)
     split_day = [b for b in bills if b.bill_group == "living" and b.metadata.get("counterparty_account") == "013:*5555"]
