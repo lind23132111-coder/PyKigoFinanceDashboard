@@ -127,24 +127,31 @@ def _classify_event_key(ev: RecurringEvent) -> tuple[str, str, BillGroup, bool, 
         if any(k in m for k in ("頭期", "裝潢", "工程", "尾款")):
             return None
         if any(k in m for k in ("房貸", "房子")):
-            cp_suffix = ev.counterparty_account[-4:] if len(ev.counterparty_account) >= 2 else ""
-            key = f"housing::{ev.counterparty_account or m}"
+            norm_cp = re.sub(r"[●*＊]+", "*", ev.counterparty_account or "")
+            cp_digits = re.sub(r"\D+", "", norm_cp)
+            cp_suffix = cp_digits[-4:] if len(cp_digits) >= 4 else cp_digits[-2:]
+            key = f"housing::{norm_cp or m}"
             label = f"{m}" + (f" (帳號尾碼 {cp_suffix})" if cp_suffix and cp_suffix not in m else "")
             return key, label, "housing_transfer", True, "monthly"
 
-    # 2. Fixed multi-period installments (e.g. 114年度綜所稅款 第06/12期)
+    # 2. Fixed multi-period installments (e.g. 114年度綜所稅款 第06/12期, or SinoPac 6- 4 期 : 遠東百貨...)
     inst_str = ev.installment
     if not inst_str:
         m_inst = re.search(r"第\s*(\d+)\s*/\s*(\d+)\s*期", m)
         if m_inst:
             inst_str = f"{m_inst.group(1)}/{m_inst.group(2)}"
+        else:
+            m_dash = re.search(r"(\d+)\s*-\s*(\d+)\s*期", m)
+            if m_dash:
+                inst_str = f"{m_dash.group(2)}/{m_dash.group(1)}"
     if inst_str and "/" in inst_str:
         try:
             _, total_p = (int(x.strip()) for x in inst_str.split("/", 1))
         except ValueError:
             total_p = 0
         if total_p >= 6:
-            base_name = re.sub(r"\s*第\s*\d+\s*/\s*\d+\s*期.*$", "", m).strip()
+            base_name = re.sub(r"^\d+\s*-\s*\d+\s*期\s*[:：]?\s*", "", m).strip()
+            base_name = re.sub(r"\s*第\s*\d+\s*/\s*\d+\s*期.*$", "", base_name).strip()
             base_name = re.sub(r"\s*/TW\s*$", "", base_name, flags=re.IGNORECASE).strip()
             return f"installment::{base_name}", f"{base_name} ({total_p}期分期)", "installment", True, "monthly"
 
@@ -306,7 +313,11 @@ def detect_recurring_bills(
             # Generic merchants require >= 3 regular cycles AND stable amount (CV <= 0.15)
             if n_cycles < 3 or cv > 0.15:
                 continue
-        elif bill_group == "living" and not is_annual_like and ckey != "util::gas" and ckey != "transfer::hoa::hoa" and not ckey.startswith("transfer::hoa::"):
+        elif bill_group == "housing_transfer":
+            # Housing transfers must recur at least twice (exclude one-off lump sum entries)
+            if n_cycles < 2:
+                continue
+        elif bill_group == "living" and not is_annual_like and ckey != "util::gas" and not ckey.startswith("transfer::hoa::"):
             # Standard monthly/bimonthly living bills need >= 2 observations
             if n_cycles < 2:
                 continue

@@ -36,19 +36,30 @@ def test_detects_housing_monthly_bimonthly_quarterly_annual_and_installment_bill
         RecurringEvent("Kigo", "sinopac_cc_stmt", "GOOGLE *YouTubePremium SINGAPORE SG", "2026-08-18", Decimal("479")),
         RecurringEvent("Kigo", "sinopac_cc_stmt", "GOOGLE *YouTubePremium SINGAPORE SG", "2026-09-18", Decimal("479")),
         RecurringEvent("Kigo", "sinopac_cc_stmt", "GOOGLE *YouTubePremium SINGAPORE SG", "2026-10-18", Decimal("479")),
-        # 6. Fixed installment (tax 12-month plan)
+        # 6. Fixed installment (tax 12-month plan + SinoPac dash installment across multiple months)
         RecurringEvent("Kigo", "taishin_cc_stmt", "114年度綜所稅款 第06/12期 /TW", "2026-11-11", Decimal("50000"), installment="06/12"),
+        RecurringEvent("Kigo", "sinopac_cc_stmt", "6- 1 期 : 示範百貨", "2026-08-21", Decimal("1000"), installment="1/6"),
+        RecurringEvent("Kigo", "sinopac_cc_stmt", "6- 2 期 : 示範百貨", "2026-09-21", Decimal("1000"), installment="2/6"),
+        # 7. Housing transfer with mixed ● / * masking merges into same stream; one-off lump sum excluded
+        RecurringEvent("PY", "sc_transfer_tx", "示範房子轉帳", "2026-09-02", Decimal("50000"), counterparty_account="807:20000●●●●●1234"),
+        RecurringEvent("PY", "sc_transfer_tx", "示範房子轉帳", "2026-10-02", Decimal("50000"), counterparty_account="807:20000*****1234"),
+        RecurringEvent("Kigo", "public_db", "房貸一次性整筆", "2026-01-11", Decimal("500000")),
     ]
 
     bills = detect_recurring_bills(events, as_of_date=date(2026, 12, 13))
     by_name = {b.name: b for b in bills}
 
-    # Housing transfer isolated into housing_transfer group
-    housing = next(b for b in bills if b.bill_group == "housing_transfer")
-    assert housing.cadence == "monthly"
-    assert housing.expected_amount == Decimal("45000")
-    assert housing.observed_count == 4
-    assert housing.next_expected_date == "2026-12-10"
+    # Housing transfer isolated into housing_transfer group (mixed ●/* merged; one-off 500k excluded)
+    housing_list = [b for b in bills if b.bill_group == "housing_transfer"]
+    assert len(housing_list) == 2
+    housing_kigo = next(b for b in housing_list if b.owner == "Kigo")
+    assert housing_kigo.cadence == "monthly"
+    assert housing_kigo.expected_amount == Decimal("45000")
+    assert housing_kigo.observed_count == 4
+    assert housing_kigo.next_expected_date == "2026-12-10"
+    housing_py = next(b for b in housing_list if b.owner == "PY")
+    assert housing_py.observed_count == 2
+    assert housing_py.expected_amount == Decimal("50000")
 
     # Bi-monthly electricity
     elec = next(b for b in bills if "台電" in b.name)
@@ -76,11 +87,15 @@ def test_detects_housing_monthly_bimonthly_quarterly_annual_and_installment_bill
     assert yt.cadence == "monthly"
     assert yt.expected_amount == Decimal("479")
 
-    # Installment plan with computed end_date (6 remaining months from 2026-11 -> 2027-05)
-    tax = next(b for b in bills if b.bill_group == "installment")
+    # Installment plans: tax 12m + SinoPac 6m merged into single bill
+    insts = [b for b in bills if b.bill_group == "installment"]
+    assert len(insts) == 2
+    tax = next(b for b in insts if "綜所稅" in b.name)
     assert tax.cadence == "monthly"
     assert tax.expected_amount == Decimal("50000")
     assert tax.end_date is not None and tax.end_date.startswith("2027-05")
+    dept = next(b for b in insts if "示範百貨" in b.name)
+    assert dept.observed_count == 2
 
 
 def test_rejects_variable_retail_food_delivery_fx_fees_and_plain_own_transfers():
