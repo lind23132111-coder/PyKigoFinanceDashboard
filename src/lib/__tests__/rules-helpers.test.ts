@@ -188,6 +188,33 @@ test("shouldAutoLearnMerchantRule promotes after 2 consecutive identical human r
         existingRuleKeys: new Set(),
     });
     assert.equal(blockedRefund, null);
+
+    // Blocked when category is 雜項 or 未辨識
+    const blockedMisc = shouldAutoLearnMerchantRule({
+        storeName: "示範雜項店",
+        categoryId: "cat-misc",
+        categoryName: "雜項",
+        paidFor: "Both",
+        recentHumanReviewsForStore: [
+            { date: "2026-12-01", amount: 150, category_id: "cat-misc", paid_for: "Both", is_reviewed: true, is_dismissed: false, metadata: {} },
+            { date: "2026-12-10", amount: 180, category_id: "cat-misc", paid_for: "Both", is_reviewed: true, is_dismissed: false, metadata: {} },
+        ],
+        existingRuleKeys: new Set(),
+    });
+    assert.equal(blockedMisc, null);
+
+    const blockedUnk = shouldAutoLearnMerchantRule({
+        storeName: "示範未辨識店",
+        categoryId: "cat-unk",
+        categoryName: "未辨識",
+        paidFor: "Both",
+        recentHumanReviewsForStore: [
+            { date: "2026-12-01", amount: 150, category_id: "cat-unk", paid_for: "Both", is_reviewed: true, is_dismissed: false, metadata: {} },
+            { date: "2026-12-10", amount: 180, category_id: "cat-unk", paid_for: "Both", is_reviewed: true, is_dismissed: false, metadata: {} },
+        ],
+        existingRuleKeys: new Set(),
+    });
+    assert.equal(blockedUnk, null);
 });
 
 test("evaluateRuleAutoLock exempts confirmed recurring bills within 1.5x tolerance and blocks spikes", () => {

@@ -12,6 +12,7 @@ from finance_ingest.parsers.base import normalize_store_name
 
 DEFAULT_MAX_AUTO_AMOUNT = Decimal("3000")
 AMOUNT_CAP_EXEMPT_CATEGORIES = {"水電瓦斯", "房貸"}
+NON_LEARNABLE_CATEGORY_NAMES = {"雜項", "未辨識"}
 CONFIRMED_RECURRING_SPIKE_RATIO = Decimal("1.5")
 
 OPAQUE_BANK_DEBIT_RE = re.compile(
@@ -471,16 +472,22 @@ def detect_auto_learned_rules(
     *,
     rules: RulesConfig,
     existing_rules: list[dict[str, Any]],
+    categories: list[dict[str, Any]] | None = None,
     min_consecutive: int = 2,
 ) -> list[dict[str, Any]]:
     """Promote non-multi-category merchants with >=2 consecutive identical human reviews to DB rules.
 
     Guards:
     - Learns ONLY from human-reviewed rows (skips metadata.auto_approved == True to prevent feedback loops).
-    - Skips multi-category stores, opaque bank debits, refunds (<=0), dismissed, or uncategorized rows.
+    - Skips multi-category stores, opaque bank debits, refunds (<=0), dismissed, uncategorized, or 雜項/未辨識 rows.
     - Never overwrites existing rules (preserving user_locked or disabled overrides).
     """
     existing_keys = {str(r.get("rule_key") or "") for r in existing_rules}
+    blocked_cat_ids = {
+        str(c["id"])
+        for c in (categories or [])
+        if str(c.get("name") or "").strip() in NON_LEARNABLE_CATEGORY_NAMES and c.get("id")
+    }
 
     by_store: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in reviewed_expenses:
@@ -521,6 +528,8 @@ def detect_auto_learned_rules(
             continue
 
         cat_id = next(iter(cats))
+        if cat_id in blocked_cat_ids:
+            continue
         paid_for = next(iter(paid_fors))
         if paid_for not in ("Both", "Kigo", "PY"):
             paid_for = "Both"

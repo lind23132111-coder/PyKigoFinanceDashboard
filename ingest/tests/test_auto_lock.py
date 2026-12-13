@@ -362,6 +362,27 @@ def test_auto_learning_promotes_only_2x_consecutive_human_reviews_and_respects_g
     assert learned[0]["match_target"] == "merchant"
 
 
+def test_auto_learning_skips_misc_and_unidentified_categories():
+    rules = _base_rules()
+    cats_with_misc = CATEGORIES + [
+        {"id": "cat-misc", "name": "雜項"},
+        {"id": "cat-unk", "name": "未辨識"},
+    ]
+    reviewed_history = [
+        {"date": "2026-12-01", "store_name": "示範雜店", "category_id": "cat-misc", "paid_for": "Both", "amount": 200, "is_reviewed": True, "is_dismissed": False, "metadata": {}},
+        {"date": "2026-12-05", "store_name": "示範雜店", "category_id": "cat-misc", "paid_for": "Both", "amount": 250, "is_reviewed": True, "is_dismissed": False, "metadata": {}},
+        {"date": "2026-12-01", "store_name": "示範未知店", "category_id": "cat-unk", "paid_for": "Both", "amount": 300, "is_reviewed": True, "is_dismissed": False, "metadata": {}},
+        {"date": "2026-12-05", "store_name": "示範未知店", "category_id": "cat-unk", "paid_for": "Both", "amount": 350, "is_reviewed": True, "is_dismissed": False, "metadata": {}},
+    ]
+    learned = detect_auto_learned_rules(
+        reviewed_history,
+        rules=rules,
+        existing_rules=[],
+        categories=cats_with_misc,
+    )
+    assert learned == []
+
+
 def test_real_rules_yaml_fixes_transport_category_and_uber_word_boundary():
     repo_root = Path(__file__).resolve().parents[2]
     real_rules = load_rules_config(repo_root / "ingest" / "config" / "rules.yaml")

@@ -10,7 +10,9 @@ import {
     sanitizeIngestionAnomalies,
     sanitizeExpenseUpdatePayload,
 } from "@/lib/expense-helpers";
-import { tryAutoLearnFromConfirmedExpenses } from "@/app/actions/rules";
+import { tryAutoLearnFromConfirmedExpenses, getClassificationRules } from "@/app/actions/rules";
+import { getRecurringBills } from "@/app/actions/recurring";
+import { getGoals } from "@/app/actions/goals";
 
 function isMissingV3ColumnError(error: any): boolean {
     const msg = String(error?.message || error?.details || "");
@@ -879,9 +881,6 @@ export async function getExpenseStats(
     }
 
     try {
-        const categories = await getCategories();
-        const catMap = new Map((categories as ExpenseCategory[]).map(c => [c.id, c]));
-
         const start = startDate ? new Date(startDate) : null;
         const end = endDate ? new Date(endDate) : null;
 
@@ -904,43 +903,48 @@ export async function getExpenseStats(
         const prevStartStr = prevStart?.toISOString().split('T')[0];
         const prevEndStr = prevEnd?.toISOString().split('T')[0];
 
-        // Paginated queries (eliminates PostgREST 1,000-row cap) with V3 is_dismissed fallback
+        // Paginated queries (eliminates PostgREST 1,000-row cap) with V3 is_dismissed fallback — run all 3 in parallel!
         const fetchPeriod = async (includeDismissed: boolean) => {
-            const currentRes = await fetchAllRows<{ amount: number; category_id: string; goal_id: string | null }>((from, to) => {
-                let q = supabase.from('expenses').select('amount, category_id, goal_id').eq('is_reviewed', true);
-                if (includeDismissed) q = q.eq('is_dismissed', false);
-                if (startDate && endDate) q = q.gte('date', startDate).lte('date', endDate);
-                if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
-                if (goal_id) q = q.eq('goal_id', goal_id);
-                if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
-                return q.range(from, to);
-            });
-            if (currentRes.error) return { currentRes, allTimeRes: { data: [], error: null }, prevRes: { data: [], error: null } };
-
-            const allTimeRes = await fetchAllRows<{ amount: number }>((from, to) => {
-                let q = supabase.from('expenses').select('amount').eq('is_reviewed', true);
-                if (includeDismissed) q = q.eq('is_dismissed', false);
-                if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
-                if (goal_id) q = q.eq('goal_id', goal_id);
-                if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
-                return q.range(from, to);
-            });
-
-            const prevRes = prevStartStr && prevEndStr
-                ? await fetchAllRows<{ amount: number }>((from, to) => {
-                    let q = supabase.from('expenses').select('amount').gte('date', prevStartStr).lte('date', prevEndStr).eq('is_reviewed', true);
+            const [currentRes, allTimeRes, prevRes] = await Promise.all([
+                fetchAllRows<{ amount: number; category_id: string; goal_id: string | null }>((from, to) => {
+                    let q = supabase.from('expenses').select('amount, category_id, goal_id').eq('is_reviewed', true);
+                    if (includeDismissed) q = q.eq('is_dismissed', false);
+                    if (startDate && endDate) q = q.gte('date', startDate).lte('date', endDate);
+                    if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+                    if (goal_id) q = q.eq('goal_id', goal_id);
+                    if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
+                    return q.range(from, to);
+                }),
+                fetchAllRows<{ amount: number }>((from, to) => {
+                    let q = supabase.from('expenses').select('amount').eq('is_reviewed', true);
                     if (includeDismissed) q = q.eq('is_dismissed', false);
                     if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
                     if (goal_id) q = q.eq('goal_id', goal_id);
                     if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
                     return q.range(from, to);
-                })
-                : { data: [], error: null };
+                }),
+                prevStartStr && prevEndStr
+                    ? fetchAllRows<{ amount: number }>((from, to) => {
+                          let q = supabase.from('expenses').select('amount').gte('date', prevStartStr).lte('date', prevEndStr).eq('is_reviewed', true);
+                          if (includeDismissed) q = q.eq('is_dismissed', false);
+                          if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
+                          if (goal_id) q = q.eq('goal_id', goal_id);
+                          if (paid_for && paid_for !== 'Both') q = q.eq('paid_for', paid_for);
+                          return q.range(from, to);
+                      })
+                    : Promise.resolve({ data: [] as { amount: number }[], error: null }),
+            ]);
 
             return { currentRes, allTimeRes, prevRes };
         };
 
-        let { currentRes, allTimeRes, prevRes } = await fetchPeriod(true);
+        const [categories, firstPeriod] = await Promise.all([
+            getCategories(lang),
+            fetchPeriod(true),
+        ]);
+        const catMap = new Map((categories as ExpenseCategory[]).map(c => [c.id, c]));
+
+        let { currentRes, allTimeRes, prevRes } = firstPeriod;
         if (currentRes.error && isMissingV3ColumnError(currentRes.error)) {
             ({ currentRes, allTimeRes, prevRes } = await fetchPeriod(false));
         }
@@ -983,4 +987,98 @@ export async function getExpenseStats(
         console.error("Stats Error:", err);
         throw err;
     }
+}
+
+export async function getUnreviewedCount(): Promise<number> {
+    if (process.env.NEXT_PUBLIC_DEMO_MODE === 'true') {
+        return 3;
+    }
+    let { count, error } = await supabase
+        .from('expenses')
+        .select('id', { count: 'exact', head: true })
+        .eq('is_reviewed', false)
+        .eq('is_dismissed', false);
+
+    if (error && isMissingV3ColumnError(error)) {
+        ({ count, error } = await supabase
+            .from('expenses')
+            .select('id', { count: 'exact', head: true })
+            .eq('is_reviewed', false));
+    }
+    if (error) return 0;
+    return count ?? 0;
+}
+
+/**
+ * Single batched Server Action for /expenses initial load & filter switches.
+ * Collapses 10+ sequential browser->Server Action round-trips into ONE parallel server invocation.
+ */
+export async function getExpensesPageBundle(params: {
+    activeTab: string;
+    startDate: string;
+    endDate: string;
+    showUnconfirmedOnly: boolean;
+    filterMode: 'month' | 'quarter' | 'year';
+    paidForFilter: string;
+    lang?: string;
+    includeStatic?: boolean;
+}) {
+    const isProjectTab = params.activeTab !== 'all' && params.activeTab !== 'general';
+    const projectLabel = params.activeTab === 'all' ? undefined : (isProjectTab ? undefined : params.activeTab);
+    const goalId = isProjectTab ? params.activeTab : undefined;
+
+    const [
+        expenses,
+        unreviewedCount,
+        settlement,
+        settlementHistory,
+        stats,
+        anomalies,
+        categories,
+        goals,
+        recurringRes,
+        rulesRes,
+    ] = await Promise.all([
+        getExpenses({
+            project_label: projectLabel,
+            goal_id: goalId,
+            is_reviewed: params.showUnconfirmedOnly ? false : undefined,
+            startDate: isProjectTab ? undefined : (params.startDate || undefined),
+            endDate: isProjectTab ? undefined : (params.endDate || undefined),
+            limit: 24,
+            sortBy: 'date',
+            sortOrder: 'descending',
+            paid_for: params.paidForFilter,
+        }, params.lang),
+        getUnreviewedCount(),
+        getSplitSettlement(projectLabel, goalId, undefined, undefined, params.lang),
+        getSettlementHistory(projectLabel, goalId),
+        getExpenseStats(
+            isProjectTab ? "" : params.startDate,
+            isProjectTab ? "" : params.endDate,
+            projectLabel,
+            params.filterMode,
+            goalId,
+            params.paidForFilter,
+            params.lang
+        ),
+        getIngestionAnomalies(),
+        params.includeStatic ? getCategories(params.lang) : Promise.resolve(null),
+        params.includeStatic ? getGoals(params.lang) : Promise.resolve(null),
+        params.includeStatic ? getRecurringBills() : Promise.resolve(null),
+        params.includeStatic ? getClassificationRules() : Promise.resolve(null),
+    ]);
+
+    return {
+        expenses,
+        unreviewedCount,
+        settlement,
+        settlementHistory,
+        stats,
+        anomalies,
+        categories,
+        goals,
+        recurringRes,
+        rulesRes,
+    };
 }

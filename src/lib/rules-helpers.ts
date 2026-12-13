@@ -7,6 +7,7 @@ import type {
 
 export const DEFAULT_MAX_AUTO_AMOUNT = 3000;
 export const AMOUNT_CAP_EXEMPT_CATEGORIES = new Set(["水電瓦斯", "房貸"]);
+export const NON_LEARNABLE_CATEGORY_NAMES = new Set(["雜項", "未辨識"]);
 export const CONFIRMED_RECURRING_SPIKE_RATIO = 1.5;
 
 const STORE_ALIASES: Record<string, string> = {
@@ -285,6 +286,7 @@ export interface AutoLearnPayload {
 export function shouldAutoLearnMerchantRule(params: {
     storeName: string;
     categoryId: string | null | undefined;
+    categoryName?: string | null;
     paidFor: string | null | undefined;
     goalId?: string | null;
     recentHumanReviewsForStore: Array<{
@@ -303,6 +305,7 @@ export function shouldAutoLearnMerchantRule(params: {
     const minConsecutive = params.minConsecutive ?? 2;
     const rawStore = String(params.storeName || "").trim();
     if (!rawStore || !params.categoryId) return null;
+    if (params.categoryName && NON_LEARNABLE_CATEGORY_NAMES.has(params.categoryName.trim())) return null;
     if (isMultiCategoryMerchant(rawStore) || isOpaqueBankDebitName(rawStore)) return null;
 
     const norm = normalizeMerchantForRule(rawStore);

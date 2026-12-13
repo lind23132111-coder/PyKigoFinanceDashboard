@@ -285,20 +285,33 @@ export async function tryAutoLearnFromConfirmedExpenses(confirmedRows: Expense[]
         );
         if (eligible.length === 0) return 0;
 
-        const { rules, migrationMissing } = await getClassificationRules();
+        const uniqueStores = Array.from(new Set(eligible.map((r) => r.store_name).filter(Boolean)));
+        if (uniqueStores.length === 0) return 0;
+
+        // Targeted parallel fetch: only fetch rules, categories, and rows matching the confirmed store names
+        const [{ rules, migrationMissing }, catRes, recentRes] = await Promise.all([
+            getClassificationRules(),
+            supabase.from("expense_categories").select("id, name"),
+            supabase
+                .from("expenses")
+                .select("date, created_at, amount, store_name, category_id, paid_for, is_reviewed, is_dismissed, metadata")
+                .eq("is_reviewed", true)
+                .eq("is_dismissed", false)
+                .gt("amount", 0)
+                .in("store_name", uniqueStores)
+                .order("date", { ascending: false })
+                .limit(50),
+        ]);
+
         if (migrationMissing) return 0;
-        const existingKeys = new Set(rules.map((r) => r.rule_key));
-
-        const { data: recentReviewed } = await supabase
-            .from("expenses")
-            .select("date, created_at, amount, store_name, category_id, paid_for, is_reviewed, is_dismissed, metadata")
-            .eq("is_reviewed", true)
-            .eq("is_dismissed", false)
-            .gt("amount", 0)
-            .order("date", { ascending: false })
-            .limit(1000);
-
+        const recentReviewed = recentRes.data;
         if (!recentReviewed || recentReviewed.length === 0) return 0;
+
+        const existingKeys = new Set(rules.map((r) => r.rule_key));
+        const catNameById = new Map<string, string>();
+        for (const c of catRes.data || []) {
+            catNameById.set(c.id, c.name);
+        }
 
         const byNormStore = new Map<string, typeof recentReviewed>();
         for (const row of recentReviewed) {
@@ -315,6 +328,7 @@ export async function tryAutoLearnFromConfirmedExpenses(confirmedRows: Expense[]
             const candidate = shouldAutoLearnMerchantRule({
                 storeName: row.store_name,
                 categoryId: row.category_id,
+                categoryName: row.category_id ? catNameById.get(row.category_id) : null,
                 paidFor: row.paid_for,
                 goalId: row.goal_id,
                 recentHumanReviewsForStore: byNormStore.get(norm) || [],

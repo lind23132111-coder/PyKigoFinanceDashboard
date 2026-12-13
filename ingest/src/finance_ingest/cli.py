@@ -1419,6 +1419,7 @@ def cmd_apply_rules(args: argparse.Namespace) -> int:
                 human_reviewed,
                 rules=rules,
                 existing_rules=existing_rules,
+                categories=categories,
             )
             if not args.dry_run and learned_payloads:
                 learned_count = repo.insert_classification_rules_ignore_existing(learned_payloads)

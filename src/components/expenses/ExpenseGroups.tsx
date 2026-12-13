@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, memo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useDeferredValue, memo } from 'react';
 import {
     Receipt,
     Trash2,
@@ -23,6 +23,7 @@ import {
     getExpenses,
     updateExpense,
     deleteExpense,
+    deleteExpenses,
     confirmExpensesBulk
 } from "@/app/actions/expenses";
 import { lockMerchantRule } from "@/app/actions/rules";
@@ -56,8 +57,11 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     // Batch props
     isSelected,
     onToggleSelection,
+    onToggleSelectionId,
     isBatchMode,
     onStageUpdate,
+    onStageUpdateById,
+    onConfirmedId,
     stagedFields
 }: {
     item: Expense,
@@ -67,8 +71,11 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     onUpdate: () => void,
     isSelected?: boolean,
     onToggleSelection?: () => void,
+    onToggleSelectionId?: (id: string) => void,
     isBatchMode?: boolean,
     onStageUpdate?: (fields: any) => void,
+    onStageUpdateById?: (id: string, fields: any) => void,
+    onConfirmedId?: (id: string, updated: Partial<Expense>, lockedOtherCount?: number) => void,
     stagedFields?: any
 }) {
     const [showItems, setShowItems] = useState(false);
@@ -92,30 +99,31 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     const hasStagedChanges = stagedFields && Object.keys(stagedFields).length > 0;
 
     const handleFieldChange = (field: string, value: any) => {
-        if (onStageUpdate) {
-            if (field === 'goal_id') {
-                onStageUpdate({
-                    goal_id: value,
-                    project_label: value ? 'goal' : 'general',
-                });
-            } else {
-                onStageUpdate({ [field]: value });
-            }
+        const patch = field === 'goal_id'
+            ? { goal_id: value, project_label: value ? 'goal' : 'general' }
+            : { [field]: value };
+        if (onStageUpdateById) {
+            onStageUpdateById(item.id, patch);
+        } else if (onStageUpdate) {
+            onStageUpdate(patch);
         }
         // Auto-select if in batch mode and not already selected
-        if (isBatchMode && !isSelected && onToggleSelection) {
-            onToggleSelection();
+        if (isBatchMode && !isSelected) {
+            if (onToggleSelectionId) onToggleSelectionId(item.id);
+            else onToggleSelection?.();
         }
     };
 
     const handleConfirmSingle = async () => {
         try {
-            await updateExpense(item.id, {
+            const payload = {
                 ...currentFields,
                 project_label: currentFields.goal_id ? 'goal' : 'general',
                 is_reviewed: true,
-            });
-            onUpdate();
+            };
+            await updateExpense(item.id, payload);
+            if (onConfirmedId) onConfirmedId(item.id, payload);
+            else onUpdate();
         } catch (error: any) {
             console.error("Failed to confirm expense:", error);
             alert(`確認失敗：${error?.message || "未知錯誤"}`);
@@ -129,11 +137,12 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
         }
         setLockingRule(true);
         try {
-            await updateExpense(item.id, {
+            const payload = {
                 ...currentFields,
                 project_label: currentFields.goal_id ? 'goal' : 'general',
                 is_reviewed: true,
-            });
+            };
+            await updateExpense(item.id, payload);
             const res = await lockMerchantRule({
                 store_name: currentFields.store_name,
                 category_id: currentFields.category_id,
@@ -145,7 +154,8 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
             } else if (res.autoLockedOthers > 0) {
                 alert(`已記住「${currentFields.store_name}」，並順便自動鎖定另外 ${res.autoLockedOthers} 筆同規則待審帳務！`);
             }
-            onUpdate();
+            if (onConfirmedId) onConfirmedId(item.id, payload, res.autoLockedOthers);
+            else onUpdate();
         } catch (error: any) {
             console.error("Failed to lock merchant rule:", error);
             alert(`鎖定規則失敗：${error?.message || "未知錯誤"}`);
@@ -172,7 +182,11 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
 
     return (
         <div
-            onClick={() => isBatchMode && onToggleSelection?.()}
+            onClick={() => {
+                if (!isBatchMode) return;
+                if (onToggleSelectionId) onToggleSelectionId(item.id);
+                else onToggleSelection?.();
+            }}
             className={cn(
                 "group bg-white border rounded-[2rem] p-5 hover:shadow-xl transition-all duration-300 relative overflow-hidden cursor-pointer",
                 isUnconfirmed ? "border-amber-200 bg-amber-50/10" : "border-gray-100",
@@ -464,10 +478,11 @@ export function AllExpensesModal({
     const [allExpenses, setAllExpenses] = useState<Expense[]>([]);
     const [isLoading, setIsLoading] = useState(true);
     const [search, setSearch] = useState("");
-    const isProject = activeTab !== 'all' && activeTab !== 'general';
-    const [startDate, setStartDate] = useState("");
-    const [endDate, setEndDate] = useState("");
-    const [sortBy, setSortBy] = useState<'date' | 'updated_at'>('date');
+    const deferredSearch = useDeferredValue(search);
+    const [visibleCount, setVisibleCount] = useState(30);
+    const [startDate, setStartDate] = useState(initialStartDate || "");
+    const [endDate, setEndDate] = useState(initialEndDate || "");
+    const [sortBy] = useState<'date' | 'updated_at'>('date');
     const [filterGoalId, setFilterGoalId] = useState(activeTab === 'all' || activeTab === 'general' ? "" : activeTab);
     const [showUnconfirmedOnly, setShowUnconfirmedOnly] = useState(false);
 
@@ -476,17 +491,7 @@ export function AllExpensesModal({
     const [stagedUpdates, setStagedUpdates] = useState<Record<string, Partial<Expense>>>({});
     const [isBatchMode, setIsBatchMode] = useState(true);
 
-    // Sync from props when opening or props change
-    useEffect(() => {
-        if (initialStartDate) setStartDate(initialStartDate);
-        if (initialEndDate) setEndDate(initialEndDate);
-    }, [initialStartDate, initialEndDate]);
-
-    useEffect(() => {
-        loadAll();
-    }, [activeTab, startDate, endDate, showUnconfirmedOnly, filterGoalId]);
-
-    const loadAll = async () => {
+    const loadAll = useCallback(async () => {
         setIsLoading(true);
         try {
             const isGeneralFilter = filterGoalId === 'general';
@@ -506,31 +511,78 @@ export function AllExpensesModal({
                 endDate: showUnconfirmedOnly ? undefined : (endDate || undefined)
             });
             setAllExpenses(data);
+            setVisibleCount(30);
         } catch (error) {
             console.error(error);
         } finally {
             setIsLoading(false);
         }
-    };
+    }, [activeTab, startDate, endDate, showUnconfirmedOnly, filterGoalId, sortBy]);
 
-    const handleStageUpdate = (id: string, updates: Partial<Expense>) => {
+    useEffect(() => {
+        loadAll();
+    }, [loadAll]);
+
+    useEffect(() => {
+        setVisibleCount(30);
+    }, [deferredSearch]);
+
+    const handleStageUpdate = useCallback((id: string, updates: Partial<Expense>) => {
         setStagedUpdates(prev => ({
             ...prev,
             [id]: { ...(prev[id] || {}), ...updates }
         }));
-    };
+    }, []);
 
-    const toggleSelection = (id: string) => {
+    const toggleSelection = useCallback((id: string) => {
         setSelectedIds(prev => {
             const next = new Set(prev);
             if (next.has(id)) next.delete(id);
             else next.add(id);
             return next;
         });
-    };
+    }, []);
+
+    const handleConfirmedSingle = useCallback((id: string, updated: Partial<Expense>, lockedOtherCount?: number) => {
+        if (lockedOtherCount && lockedOtherCount > 0) {
+            loadAll();
+        } else {
+            setAllExpenses(prev =>
+                showUnconfirmedOnly
+                    ? prev.filter(e => e.id !== id)
+                    : prev.map(e => (e.id === id ? { ...e, ...updated, is_reviewed: true } : e))
+            );
+        }
+        setSelectedIds(prev => {
+            if (!prev.has(id)) return prev;
+            const next = new Set(prev);
+            next.delete(id);
+            return next;
+        });
+        onUpdate();
+    }, [showUnconfirmedOnly, loadAll, onUpdate]);
+
+    const handleDeleteSingle = useCallback(async (id: string) => {
+        if (!confirm("確定要刪除此筆記錄嗎？")) return;
+        try {
+            await deleteExpense(id);
+            setAllExpenses(prev => prev.filter(e => e.id !== id));
+            setSelectedIds(prev => {
+                if (!prev.has(id)) return prev;
+                const next = new Set(prev);
+                next.delete(id);
+                return next;
+            });
+            onUpdate();
+        } catch (error: any) {
+            console.error(error);
+            alert(`刪除失敗：${error?.message || "未知錯誤"}`);
+        }
+    }, [onUpdate]);
 
     const handleBatchConfirm = async () => {
         if (selectedIds.size === 0) return;
+        const confirmedIdSet = new Set(selectedIds);
         const itemsToConfirm = Array.from(selectedIds).map(id => ({
             id,
             updates: { ...(stagedUpdates[id] || {}), is_reviewed: true }
@@ -538,9 +590,13 @@ export function AllExpensesModal({
         try {
             setIsLoading(true);
             await confirmExpensesBulk(itemsToConfirm);
+            setAllExpenses(prev =>
+                showUnconfirmedOnly
+                    ? prev.filter(e => !confirmedIdSet.has(e.id))
+                    : prev.map(e => (confirmedIdSet.has(e.id) ? { ...e, ...(stagedUpdates[e.id] || {}), is_reviewed: true } : e))
+            );
             setSelectedIds(new Set());
             setStagedUpdates({});
-            await loadAll();
             onUpdate();
         } catch (error: any) {
             console.error(error);
@@ -554,11 +610,12 @@ export function AllExpensesModal({
         const ids = Array.from(selectedIds);
         if (ids.length === 0) return;
         if (!confirm(`確定要刪除選取的 ${ids.length} 筆記錄嗎？`)) return;
+        const deletedSet = new Set(ids);
         try {
             setIsLoading(true);
-            await Promise.all(ids.map(id => deleteExpense(id)));
+            await deleteExpenses(ids);
+            setAllExpenses(prev => prev.filter(e => !deletedSet.has(e.id)));
             setSelectedIds(new Set());
-            await loadAll();
             onUpdate();
         } catch (error: any) {
             console.error(error);
@@ -568,16 +625,26 @@ export function AllExpensesModal({
         }
     };
 
-    const q = search.trim().toLowerCase();
-    const filtered = !q
-        ? allExpenses
-        : allExpenses.filter(e => {
+    const catNameById = useMemo(() => {
+        const m = new Map<string, string>();
+        for (const c of categories || []) m.set(c.id, String(c.name || "").toLowerCase());
+        return m;
+    }, [categories]);
+
+    const filtered = useMemo(() => {
+        const q = deferredSearch.trim().toLowerCase();
+        if (!q) return allExpenses;
+        return allExpenses.filter(e => {
             if (e.store_name.toLowerCase().includes(q)) return true;
-            if (e.category_id && categories?.find((c: any) => c.id === e.category_id)?.name.toLowerCase().includes(q)) return true;
+            if (e.category_id && (catNameById.get(e.category_id) || "").includes(q)) return true;
             if (e.metadata?.bank && String(e.metadata.bank).toLowerCase().includes(q)) return true;
             if (Array.isArray(e.metadata?.items) && e.metadata.items.some(li => String(li?.name || '').toLowerCase().includes(q))) return true;
             return false;
         });
+    }, [allExpenses, deferredSearch, catNameById]);
+
+    const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+    const remainingCount = Math.max(0, filtered.length - visibleItems.length);
 
     return (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xl z-[100] flex items-center justify-center p-0 md:p-8 animate-in fade-in duration-300">
@@ -704,34 +771,37 @@ export function AllExpensesModal({
                             <p className="font-black text-lg uppercase tracking-widest">No matching records</p>
                         </div>
                     ) : (
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                            {filtered.map(item => (
-                                <ExpenseItemCard
-                                    key={item.id}
-                                    item={item}
-                                    categories={categories || []}
-                                    goals={goals || []}
-                                    onUpdate={() => { loadAll(); onUpdate(); }}
-                                    isSelected={selectedIds.has(item.id)}
-                                    onToggleSelection={() => toggleSelection(item.id)}
-                                    isBatchMode={isBatchMode}
-                                    onStageUpdate={(fields) => handleStageUpdate(item.id, fields)}
-                                    stagedFields={stagedUpdates[item.id]}
-                                    onDelete={async (id) => {
-                                        if (confirm("確定要刪除此筆記錄嗎？")) {
-                                            try {
-                                                await deleteExpense(id);
-                                                await loadAll();
-                                                onUpdate();
-                                            } catch (error: any) {
-                                                console.error(error);
-                                                alert(`刪除失敗：${error?.message || "未知錯誤"}`);
-                                            }
-                                        }
-                                    }}
-                                />
-                            ))}
-                        </div>
+                        <>
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                {visibleItems.map(item => (
+                                    <ExpenseItemCard
+                                        key={item.id}
+                                        item={item}
+                                        categories={categories || []}
+                                        goals={goals || []}
+                                        onUpdate={loadAll}
+                                        onConfirmedId={handleConfirmedSingle}
+                                        isSelected={selectedIds.has(item.id)}
+                                        onToggleSelectionId={toggleSelection}
+                                        isBatchMode={isBatchMode}
+                                        onStageUpdateById={handleStageUpdate}
+                                        stagedFields={stagedUpdates[item.id]}
+                                        onDelete={handleDeleteSingle}
+                                    />
+                                ))}
+                            </div>
+                            {remainingCount > 0 && (
+                                <div className="mt-6 flex justify-center">
+                                    <button
+                                        type="button"
+                                        onClick={() => setVisibleCount(c => c + 30)}
+                                        className="px-6 py-3 rounded-2xl bg-white hover:bg-indigo-50 border border-gray-200 text-xs font-black text-indigo-600 shadow-sm transition-all"
+                                    >
+                                        載入更多（剩餘 {remainingCount} 筆，目前已顯示 {visibleItems.length}/{filtered.length}）
+                                    </button>
+                                </div>
+                            )}
+                        </>
                     )}
                 </div>
 

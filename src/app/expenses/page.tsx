@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
     Plus,
     Zap,
@@ -40,21 +40,24 @@ import { ExpenseCategoryChart } from "@/components/expenses/ExpenseCategoryChart
 import { PipelineAnomalyBanner } from "@/components/expenses/PipelineAnomalyBanner";
 import { RecurringBillsPanel } from "@/components/expenses/RecurringBillsPanel";
 import { ClassificationRulesPanel } from "@/components/expenses/ClassificationRulesPanel";
-import { getRecurringBills } from "@/app/actions/recurring";
-import { getClassificationRules } from "@/app/actions/rules";
 import { summarizeRecurringBills } from "@/lib/recurring-helpers";
-import type { ClassificationRule, RecurringBill } from "@/types/expenses";
 import { useLanguage } from "@/context/LanguageContext";
 
 export default function ExpensesPage() {
     const { t } = useLanguage();
     const {
         expenses,
-        unreviewed,
+        unreviewedCount,
         anomalies,
         recentExpenses,
         categories,
         goals,
+        recurringBills,
+        recurringMigrationMissing,
+        classificationRules,
+        rulesMigrationMissing,
+        reloadRecurring,
+        reloadRules,
         settlement,
         settlementHistory,
         isLoading,
@@ -142,27 +145,6 @@ export default function ExpensesPage() {
 
     // Goal progress (if activeTab is a goal)
     const [viewMode, setViewMode] = useState<'ledger' | 'recurring' | 'rules'>('ledger');
-    const [recurringBills, setRecurringBills] = useState<RecurringBill[]>([]);
-    const [recurringMigrationMissing, setRecurringMigrationMissing] = useState(false);
-    const [classificationRules, setClassificationRules] = useState<ClassificationRule[]>([]);
-    const [rulesMigrationMissing, setRulesMigrationMissing] = useState(false);
-
-    const loadRecurring = useCallback(async () => {
-        const res = await getRecurringBills();
-        setRecurringBills(res.bills);
-        setRecurringMigrationMissing(res.migrationMissing);
-    }, []);
-
-    const loadRules = useCallback(async () => {
-        const res = await getClassificationRules();
-        setClassificationRules(res.rules);
-        setRulesMigrationMissing(res.migrationMissing);
-    }, []);
-
-    useEffect(() => {
-        loadRecurring();
-        loadRules();
-    }, [loadRecurring, loadRules]);
 
     const recurringSummary = useMemo(
         () => summarizeRecurringBills(recurringBills),
@@ -292,15 +274,15 @@ export default function ExpensesPage() {
                 <RecurringBillsPanel
                     bills={recurringBills}
                     migrationMissing={recurringMigrationMissing}
-                    onRefresh={loadRecurring}
+                    onRefresh={reloadRecurring}
                 />
             ) : viewMode === 'rules' ? (
                 <ClassificationRulesPanel
                     rules={classificationRules}
                     categories={categories}
                     migrationMissing={rulesMigrationMissing}
-                    onRefresh={loadRules}
-                    onExpensesChanged={loadData}
+                    onRefresh={reloadRules}
+                    onExpensesChanged={() => loadData(true)}
                 />
             ) : (
             <>
@@ -540,9 +522,9 @@ export default function ExpensesPage() {
                         className="flex-shrink-0 flex items-center gap-4 px-10 py-6 bg-white hover:bg-indigo-50 text-slate-900 rounded-[2rem] font-black text-lg transition-all shadow-2xl shadow-indigo-500/20 active:scale-95 group relative"
                     >
                         <span>{t('expenses.manageDetailsBtn')}</span>
-                        {unreviewed.length > 0 && (
+                        {unreviewedCount > 0 && (
                             <span className="bg-amber-500 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-sm">
-                                {unreviewed.length} 待確認
+                                {unreviewedCount} 待確認
                             </span>
                         )}
                         <div className="w-8 h-8 rounded-full bg-indigo-600 text-white flex items-center justify-center group-hover:translate-x-1 transition-transform">
