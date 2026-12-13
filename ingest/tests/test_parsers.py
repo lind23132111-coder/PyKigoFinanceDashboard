@@ -626,3 +626,146 @@ def test_cc_stmt_parenthesized_negative_refunds_sinopac_taishin_and_hsbc():
     assert res_hsbc.transactions[1].amount == Decimal("-50")
 
 
+def test_real_taiwan_bank_pdf_layouts_synthetic_regression():
+    """Anonymized regression tests matching real decrypted layouts across all 7 Taiwan banks."""
+    # 1. SinoPac CC: MM/DD dates, 4-digit last4, FX tail, dash installment, 本期金額合計
+    sp_cc = """
+                               2026年11月 信用卡電子帳單
+     結帳日                          2026/11/18
+     本期金額合計（含退款/調整）                 4,850
+     循環利息                            100
+     本期應繳總金額                        4,950
+      10/16 10/19    永豐繳款已入帳，謝謝   MB           -50,000
+      07/19 10/21 1111 6- 4 期 : 示範百貨 999999 1,000                   2,000
+      10/17 10/20 1111 TEST HOTEL NL 3,600 10/17 THB3,700.00
+      10/26 10/28 1111 示範超市                   250
+      11/02 11/02 1111 回饋入帳戶 10 元           0
+    """
+    r_sp_cc = parse_sinopac_cc_stmt_text(sp_cc, owner="Kigo")
+    assert r_sp_cc.checksum_ok is True
+    assert r_sp_cc.statement_period == "2026-11"
+    assert len(r_sp_cc.transactions) == 3
+    assert r_sp_cc.transactions[0].raw_flags["is_installment"] == "4/6"
+    assert r_sp_cc.transactions[1].fx_original == {"currency": "THB", "amount": 3700.0}
+
+    # 2. SinoPac Bank: column-aligned 支出/存入 + closing balance from summary
+    sp_bank = """
+                                2026年11月綜合對帳單
+       新臺幣    活期儲蓄存款        000-01*-**12345-*                500           0
+        交易日       摘要         支出         存入         餘額          備註/資金用途
+       帳號:000-01*-**12345-*(新臺幣)
+       2026/11/02 跨行轉帳                     1,000       1,000 0520001111000001234測試
+       2026/11/15 示範支出          500                    500 測試扣款
+    """
+    r_sp_b = parse_sinopac_bank_stmt_text(sp_bank, owner="Kigo")
+    assert r_sp_b.checksum_ok is True
+    assert len(r_sp_b.transactions) == 1
+    assert r_sp_b.transactions[0].amount == Decimal("500")
+
+    # 3. Taishin CC: ROC spacing, wrapped multi-line store, card last4, country/FX suffix
+    ts_cc = """
+                                          115年  11月 信用卡電子帳單
+        +本期新增款項          1,640
+           消費日 入帳起息日消費明細                  新臺幣金額  外幣折算日   消費地  幣別  外幣金額
+                      台新銀行帳戶自動轉帳扣繳台新信用
+          115/11/02 115/11/02                -40,000
+                      卡款
+                      示範卡 (卡號末四碼:1234)
+                      示範超商－測試門市
+          115/11/08 115/11/10                  140        TW
+                      TAICHU
+          115/11/09 115/11/11 DEMO SHOP TOKYO 1,500 1110 JP JPY 7,500.00
+    """
+    r_ts_cc = parse_taishin_cc_stmt_text(ts_cc, owner="PY")
+    assert r_ts_cc.checksum_ok is True
+    assert r_ts_cc.statement_period == "2026-11"
+    assert len(r_ts_cc.transactions) == 2
+    assert "示範超商" in r_ts_cc.transactions[0].store_name
+    assert r_ts_cc.transactions[1].fx_original == {"currency": "JPY", "amount": 7500.0}
+
+    # 4. Taishin Bank: 新臺幣帳戶概要區 + 新臺幣帳戶的往來明細
+    ts_bank = """
+                                  台 新 銀 行 綜  合 對 帳 單                   2026年10月
+       新臺幣帳戶概要區
+       新臺幣活存_母帳戶     000000****1234                             $4,000  Richart
+       合計                                                      $4,000
+       新臺幣帳戶的往來明細
+          帳號       日期     摘要   支票號碼  支出金額     存入金額     帳戶餘額         備註
+       000000****1234 2026/10/01 CD提款   $5,000            $10,000 ATM/跨行交易
+       000000****1234 2026/10/10 媒體轉帳   $6,000            $4,000 示範卡費
+       外幣帳戶的往來明細
+    """
+    r_ts_b = parse_taishin_bank_stmt_text(ts_bank, owner="Kigo")
+    assert r_ts_b.checksum_ok is True
+    assert len(r_ts_b.transactions) == 2
+
+    # 5. HSBC Banking Statement: DD/MM/YYYY + 承前結餘 + /CCP/ card payment flag
+    hsbc_real = """
+                                            對帳單日期                        09/12/2026
+         新臺幣活期存款                      000-00XXXX-123
+        日期    交易明細                                   存入         支出           結餘
+       09/11/2026 承前結餘                                                      100,000
+       17/11/2026 /CCP/400000XXXXXX1234
+              REF B000-00001                                   20,000      80,000
+              結餘                                                            80,000
+              交易總額                                  0    20,000
+       .F
+    """
+    r_hsbc = parse_hsbc_stmt_text(hsbc_real, owner="PY")
+    assert r_hsbc.checksum_ok is True
+    assert r_hsbc.statement_period == "2026-12"
+    assert len(r_hsbc.transactions) == 1
+    assert r_hsbc.transactions[0].raw_flags["is_credit_card_payment"] is True
+
+    # 6. Landbank: ROC dot dates + explicit 支出金額/存入金額
+    lb_real = """
+                                           數位存款帳戶交易明細
+            數位存帳號：0 0 0 0* * * *1 2 3 4( T W D) 交易期間：    115.11.01 - 115.11.30
+            日期      摘要            支出金額           存入金額           餘額               備註
+           115.11.21 存款息                     0.00           0.00            0.00
+    """
+    r_lb = parse_landbank_bank_stmt_text(lb_real, owner="PY")
+    assert r_lb.checksum_ok is True
+    assert r_lb.statement_period == "2026-11"
+    assert r_lb.transactions == []
+
+    # 7. Cathay CC: 115年1月 + 正卡本期消費 + MM/DD MM/DD desc amt last4
+    ct_real = """
+                                信用卡帳單    115年1月
+    您本月消費明細如下：
+      01/15 01/17 示範餐廳                 850 1234
+                正卡本期消費                     850
+                -----------------END-----------------
+    """
+    r_ct = parse_cathay_cc_stmt_text(ct_real, owner="Kigo")
+    assert r_ct.checksum_ok is True
+    assert r_ct.statement_period == "2026-01"
+    assert len(r_ct.transactions) == 1
+
+    # 8. DBS CC: zero-new-charges 5-column summary row
+    dbs_zero = """
+      2026年11月信用卡帳單
+    帳務明細
+         500              0             0                500            500
+       您本期的消費明細如下
+    """
+    r_dbs = parse_dbs_cc_stmt_text(dbs_zero, owner="Kigo")
+    assert r_dbs.checksum_ok is True
+    assert r_dbs.transactions == []
+
+    # 9. Standard Chartered /Type3 PDF: ASCII columns + running balance checksum
+    sc_real = """
+                                                               2026/10/21~2026/11/20
+     2026/10/20                                                           10,000.00
+                 00000*****1234   5,000.00          TWD  2026/10/25        15,000.00
+                 00000*****1234           3,000.00 TWD 2026/10/29      12,000.00
+     2026/11/20                  5,000.00 3,000.00                 12,000.00
+    """
+    r_sc = parse_sc_bank_stmt_text(sc_real, owner="Kigo")
+    assert r_sc.checksum_ok is True
+    assert r_sc.statement_period == "2026-11"
+    assert len(r_sc.transactions) == 1
+    assert r_sc.transactions[0].amount == Decimal("3000.00")
+
+
+

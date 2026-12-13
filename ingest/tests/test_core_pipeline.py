@@ -232,6 +232,16 @@ class TestTransferFilter:
         assert any(reason.startswith("own_account_transfer:822-4444") for _, reason in skipped)
         assert any(reason == "own_account_transfer:822-99000...12" for _, reason in skipped)
 
+        # HSBC /CCP/ credit card auto-debit on bank statement is also filtered
+        ccp_tx = ParsedTransaction(
+            date="2026-11-17", posting_date=None, store_name="/CCP/400000XXXXXX1234",
+            amount=Decimal("20000"), currency="TWD", source_type="bank_stmt",
+            bank="滙豐銀行", account_or_card_last4="1234",
+        )
+        kept_c, skipped_c = filter_non_expenses([ccp_tx], accounts)
+        assert kept_c == []
+        assert skipped_c[0][1] == "credit_card_payment"
+
 
 class TestBidirectionalReconciler:
     def test_sort_sources_orders_date_asc_then_priority(self):
@@ -744,6 +754,21 @@ class TestRecurringReconcilerAndClassifier:
 
 
 class TestSupabaseRepoPhase2Helpers:
+    def test_supabase_repo_supports_both_legacy_jwt_and_sb_secret_keys(self):
+        repo_jwt = SupabaseRepo("https://example.supabase.co", "eyJ_synthetic_jwt_placeholder", schema="dev")
+        try:
+            assert repo_jwt._headers["apikey"] == "eyJ_synthetic_jwt_placeholder"
+            assert repo_jwt._headers["Authorization"] == "Bearer eyJ_synthetic_jwt_placeholder"
+        finally:
+            repo_jwt.close()
+
+        repo_secret = SupabaseRepo("https://example.supabase.co", "sb_secret_synthetic_placeholder", schema="dev")
+        try:
+            assert repo_secret._headers["apikey"] == "sb_secret_synthetic_placeholder"
+            assert "Authorization" not in repo_secret._headers
+        finally:
+            repo_secret.close()
+
     def test_get_processed_content_hashes_filters_only_processed_and_skipped_transfer(self):
         repo = SupabaseRepo(url="https://example.supabase.co", service_role_key="dummy", schema="dev")
         try:

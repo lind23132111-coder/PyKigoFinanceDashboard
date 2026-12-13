@@ -7,7 +7,7 @@ from finance_ingest.config import AccountsConfig
 from finance_ingest.parsers.base import ParsedTransaction
 
 CARD_PAYMENT_RE = re.compile(
-    r"(信用卡費|卡費|信用卡自動扣繳|繳納信用卡款|信用卡扣款|信用卡繳款)",
+    r"(信用卡費|卡費|信用卡自動扣繳|繳納信用卡款|信用卡扣款|信用卡繳款|/CCP/)",
     re.IGNORECASE,
 )
 SECURITIES_RE = re.compile(

@@ -71,8 +71,111 @@ def parse_sc_transfer_tx_html(html: str, *, owner: Literal["Kigo", "PY"]) -> Sta
     return StatementResult(parser_id="sc_transfer_tx", owner=owner, statement_period=period, transactions=txs)
 
 
+def _parse_sc_real_type3_bank_stmt(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult | None:
+    """Parse real Standard Chartered /Type3 PDF where CJK glyphs are outlines and ASCII columns remain intact."""
+    m_range = re.search(r"(\d{4}/\d{2}/\d{2})~(\d{4}/\d{2}/\d{2})", text)
+    if not m_range or "TWD" not in text:
+        return None
+    period = m_range.group(2).replace("/", "-")[:7]
+
+    open_re = re.compile(r"^\s*(\d{4}/\d{2}/\d{2})\s+([\d,]+\.\d{2})\s*$")
+    tx_re = re.compile(
+        r"^\s*([0-9*●]+(\d{4}))\s+([\d,]+\.\d{2})\s+TWD\s+(\d{4}/\d{2}/\d{2})(?:\s+([A-Z]{2,6}))?\s+([\d,]+\.\d{2})\s*$"
+    )
+    summary_re = re.compile(
+        r"^\s*(\d{4}/\d{2}/\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$"
+    )
+
+    lines = text.splitlines()
+    open_bal: Decimal | None = None
+    prev_bal: Decimal | None = None
+    close_bal: Decimal | None = None
+    expected_in: Decimal | None = None
+    expected_out: Decimal | None = None
+    total_in = Decimal("0")
+    total_out = Decimal("0")
+    outflows: list[ParsedTransaction] = []
+    started = False
+
+    for idx, ln in enumerate(lines):
+        if not started:
+            m_open = open_re.match(ln)
+            if m_open:
+                # Confirm a TWD transaction row follows within the next few lines
+                lookahead = "\n".join(lines[idx + 1 : idx + 6])
+                if " TWD " in lookahead:
+                    open_bal = parse_decimal_amount(m_open.group(2))
+                    prev_bal = open_bal
+                    started = True
+            continue
+
+        m_sum = summary_re.match(ln)
+        if m_sum:
+            expected_in = parse_decimal_amount(m_sum.group(2))
+            expected_out = parse_decimal_amount(m_sum.group(3))
+            close_bal = parse_decimal_amount(m_sum.group(4))
+            break
+
+        m_tx = tx_re.match(ln)
+        if not m_tx:
+            continue
+        last4 = m_tx.group(2)
+        amt = parse_decimal_amount(m_tx.group(3))
+        tx_date = parse_roc_or_ad_date(m_tx.group(4))
+        tag = m_tx.group(5) or ""
+        bal = parse_decimal_amount(m_tx.group(6))
+
+        is_out = False
+        if prev_bal is not None:
+            if prev_bal - amt == bal:
+                is_out = True
+            elif prev_bal + amt == bal:
+                is_out = False
+        prev_bal = bal
+
+        if is_out:
+            total_out += amt
+            desc = f"渣打活存支出 ({tag})" if tag else "渣打活存支出"
+            outflows.append(
+                ParsedTransaction(
+                    date=tx_date,
+                    posting_date=None,
+                    store_name=desc,
+                    amount=amt,
+                    currency="TWD",
+                    source_type="bank_stmt",
+                    bank="渣打銀行",
+                    account_or_card_last4=last4,
+                )
+            )
+        else:
+            total_in += amt
+
+    if open_bal is None or close_bal is None:
+        return None
+
+    computed_close = open_bal + total_in - total_out
+    checksums = [make_checksum("渣打台幣活存餘額", "TWD", close_bal, computed_close)]
+    if expected_out is not None:
+        checksums.append(make_checksum("渣打台幣活存支出合計", "TWD", expected_out, total_out))
+    if expected_in is not None:
+        checksums.append(make_checksum("渣打台幣活存存入合計", "TWD", expected_in, total_in))
+
+    return StatementResult(
+        parser_id="sc_bank_stmt",
+        owner=owner,
+        statement_period=period,
+        transactions=outflows,
+        checksums=checksums,
+    )
+
+
 def parse_sc_bank_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
     """Parse decrypted Standard Chartered consolidated monthly statement PDF text + verify balance checksum."""
+    real_res = _parse_sc_real_type3_bank_stmt(text, owner=owner)
+    if real_res is not None:
+        return real_res
+
     period: str | None = None
     m_p = re.search(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月", text)
     if m_p:

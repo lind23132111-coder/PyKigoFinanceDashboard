@@ -16,11 +16,14 @@ class SupabaseRepo:
         self.schema = schema
         self._headers = {
             "apikey": service_role_key,
-            "Authorization": f"Bearer {service_role_key}",
             "Accept-Profile": schema,
             "Content-Profile": schema,
             "Content-Type": "application/json",
         }
+        # Legacy JWT service_role keys (eyJ...) require Authorization: Bearer;
+        # new Supabase sb_secret_... keys authenticate via apikey header alone.
+        if not service_role_key.startswith("sb_secret_"):
+            self._headers["Authorization"] = f"Bearer {service_role_key}"
         self._client = httpx.Client(headers=self._headers, timeout=30.0)
 
     def close(self) -> None:

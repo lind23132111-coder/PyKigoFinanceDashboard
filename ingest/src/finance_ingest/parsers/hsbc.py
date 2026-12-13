@@ -102,8 +102,150 @@ def parse_hsbc_cc_instant_html(html: str, *, owner: Literal["Kigo", "PY"]) -> St
     return StatementResult(parser_id="hsbc_cc_instant", owner=owner, statement_period=period, transactions=txs)
 
 
+def _parse_ddmmyyyy(raw: str) -> str:
+    dd, mm, yyyy = raw.split("/")
+    return parse_roc_or_ad_date(f"{yyyy}/{mm}/{dd}")
+
+
+def _parse_hsbc_real_banking_stmt(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult | None:
+    """Parse real HSBC Taiwan 運籌理財對帳單 (DD/MM/YYYY, 新臺幣活期存款, 承前結餘/結餘/交易總額)."""
+    if "新臺幣活期存款" not in text or "承前結餘" not in text:
+        return None
+
+    m_stmt_dt = re.search(r"對帳單日期\s+(\d{2})/(\d{2})/(\d{4})", text)
+    period = f"{m_stmt_dt.group(3)}-{m_stmt_dt.group(2)}" if m_stmt_dt else None
+
+    lines = text.splitlines()
+    in_twd_section = False
+    open_bal: Decimal | None = None
+    close_bal: Decimal | None = None
+    in_col = 0
+    out_col = 0
+    acct_last4: str | None = None
+
+    cur_date: str | None = None
+    cur_desc_parts: list[str] = []
+    prev_bal: Decimal | None = None
+    total_in = Decimal("0")
+    total_out = Decimal("0")
+    outflows: list[ParsedTransaction] = []
+
+    date_start_re = re.compile(r"^\s*(\d{2}/\d{2}/\d{4})\s+(.*)$")
+    amt_bal_re = re.compile(r"^(.*?)\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s*$")
+
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if "新臺幣活期存款" in stripped:
+            in_twd_section = True
+            m_a = re.search(r"(\d{3,4})\s*$", stripped)
+            acct_last4 = m_a.group(1) if m_a else None
+            continue
+        if not in_twd_section:
+            continue
+        if stripped == ".F" or "外幣綜合存款" in stripped:
+            break
+        if "日期" in stripped and "存入" in stripped and "支出" in stripped and "結餘" in stripped:
+            in_col = ln.find("存入")
+            out_col = ln.find("支出")
+            continue
+        if "承前結餘" in stripped:
+            m_ob = re.search(r"承前結餘\s+(-?[\d,]+(?:\.\d+)?)", stripped)
+            if m_ob:
+                open_bal = parse_decimal_amount(m_ob.group(1))
+                prev_bal = open_bal
+            continue
+        if stripped.startswith("結餘"):
+            m_cb = re.search(r"結餘\s+(-?[\d,]+(?:\.\d+)?)", stripped)
+            if m_cb:
+                close_bal = parse_decimal_amount(m_cb.group(1))
+            continue
+        if stripped.startswith(("交易總額", "交易次數", "新臺幣")):
+            continue
+
+        m_dt = date_start_re.match(ln)
+        if m_dt:
+            cur_date = _parse_ddmmyyyy(m_dt.group(1))
+            cur_desc_parts = [m_dt.group(2).strip()]
+            # Check if amount + balance are on this same line
+            m_ab = amt_bal_re.match(ln)
+            if not m_ab:
+                continue
+            amt = parse_decimal_amount(m_ab.group(2))
+            bal = parse_decimal_amount(m_ab.group(3))
+            amt_pos = m_ab.start(2)
+        else:
+            if not cur_date:
+                continue
+            m_ab = amt_bal_re.match(ln)
+            if not m_ab:
+                cur_desc_parts.append(stripped)
+                continue
+            prefix_txt = m_ab.group(1).strip()
+            if prefix_txt:
+                cur_desc_parts.append(prefix_txt)
+            amt = parse_decimal_amount(m_ab.group(2))
+            bal = parse_decimal_amount(m_ab.group(3))
+            amt_pos = m_ab.start(2)
+
+        # Finalize transaction block
+        is_out = abs(amt_pos - out_col) < abs(amt_pos - in_col)
+        if prev_bal is not None:
+            if prev_bal - amt == bal:
+                is_out = True
+            elif prev_bal + amt == bal:
+                is_out = False
+        prev_bal = bal
+
+        full_desc = " ".join(p for p in cur_desc_parts if p and not p.startswith("REF "))
+        if is_out:
+            total_out += amt
+            is_ccp = "/CCP/" in full_desc
+            cp_acc: str | None = None
+            m_fm = re.search(r"(?:FM|TO)\s+(\d{3})\s+([0-9*●]+)", full_desc)
+            if m_fm:
+                cp_acc = f"{m_fm.group(1)}:{m_fm.group(2)}"
+            outflows.append(
+                ParsedTransaction(
+                    date=cur_date,
+                    posting_date=None,
+                    store_name=full_desc or "滙豐活存支出",
+                    amount=amt,
+                    currency="TWD",
+                    source_type="bank_stmt",
+                    bank="滙豐銀行",
+                    account_or_card_last4=acct_last4,
+                    counterparty_account=cp_acc,
+                    raw_flags={"is_credit_card_payment": is_ccp},
+                )
+            )
+        else:
+            total_in += amt
+
+        cur_date = None
+        cur_desc_parts = []
+
+    checksums: list[AccountChecksum] = []
+    if open_bal is not None and close_bal is not None:
+        computed_close = open_bal - total_out + total_in
+        checksums.append(make_checksum("滙豐台幣活存餘額", "TWD", close_bal, computed_close))
+
+    return StatementResult(
+        parser_id="hsbc_stmt",
+        owner=owner,
+        statement_period=period,
+        transactions=outflows,
+        checksums=checksums,
+    )
+
+
 def parse_hsbc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
     """Parse decrypted HSBC monthly statement PDF text (supports BOTH CC and checking subaccounts)."""
+    real_res = _parse_hsbc_real_banking_stmt(text, owner=owner)
+    if real_res is not None:
+        return real_res
+
     m_period = re.search(r"(\d{4})[/-](\d{1,2})", text)
     period = f"{int(m_period.group(1)):04d}-{int(m_period.group(2)):02d}" if m_period else None
 
