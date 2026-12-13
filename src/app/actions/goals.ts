@@ -15,7 +15,20 @@ const DEMO_GOALS = [
     },
     {
         id: "demo-goal-2", name: "日本滑雪之旅", target_amount: 200000,
-        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2026-02-28",
+        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2027-02-28",
+        meta: { spent_balance: 0 }
+    }
+];
+
+const DEMO_GOALS_EN = [
+    {
+        id: "demo-goal-1", name: "Home Renovation", target_amount: 1500000,
+        current_funding: 800000, progress: 53.3, category: "upcoming_expense", target_date: "2026-12-31",
+        meta: { spent_balance: 14500 }
+    },
+    {
+        id: "demo-goal-2", name: "Japan Ski Trip", target_amount: 200000,
+        current_funding: 150000, progress: 75.0, category: "upcoming_expense", target_date: "2027-02-28",
         meta: { spent_balance: 0 }
     }
 ];
@@ -28,8 +41,10 @@ const DEMO_ASSETS = [
 // ─────────────────────────────────────────────────────────────────
 // LIVE DATA FUNCTIONS
 // ─────────────────────────────────────────────────────────────────
-export async function getGoalsWithProgress() {
-    if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") return DEMO_GOALS;
+export async function getGoalsWithProgress(lang?: string) {
+    if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") {
+        return lang === 'en' ? DEMO_GOALS_EN : DEMO_GOALS;
+    }
 
     const [goalsRes, snapshotsRes] = await Promise.all([
         supabase.from('goals').select(`*, goal_asset_mapping (asset_id)`).order('category', { ascending: false }).order('priority', { ascending: true }),

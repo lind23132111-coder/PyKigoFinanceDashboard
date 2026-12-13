@@ -25,11 +25,10 @@ const DEMO_DASHBOARD_DATA = {
         { name: "Both", value: 25.0, raw_value: 24605000, color: "#6366f1", originalKey: "Both" }
     ],
     trendData: [
-        { id: "snap-1", name: "2024/4", assets: 4200, fullAssets: 4200, filteredAssets: 4200, color: "#94a3b8" },
-        { id: "snap-2", name: "2024/5", assets: 4850, fullAssets: 4850, filteredAssets: 4850, color: "#94a3b8" },
-        { id: "snap-3", name: "2024/8", assets: 6200, fullAssets: 6200, filteredAssets: 6200, color: "#94a3b8" },
-        { id: "snap-4", name: "2025/5", assets: 8400, fullAssets: 8400, filteredAssets: 8400, color: "#94a3b8" },
-        { id: "demo-snap-v3", name: "2026/2", assets: 9842, fullAssets: 9842, filteredAssets: 9842, color: "#22c55e" }
+        { id: "snap-1", name: "2025/5", assets: 4850, fullAssets: 4850, filteredAssets: 4850, color: "#94a3b8" },
+        { id: "snap-2", name: "2025/11", assets: 6200, fullAssets: 6200, filteredAssets: 6200, color: "#94a3b8" },
+        { id: "snap-3", name: "2026/3", assets: 8400, fullAssets: 8400, filteredAssets: 8400, color: "#94a3b8" },
+        { id: "demo-snap-v3", name: "2026/9", assets: 9842, fullAssets: 9842, filteredAssets: 9842, color: "#22c55e" }
     ],
     strategyAllocationData: [
         { name: "核心持股 (大型股)", value: 48.0, raw_value: 47241600, color: "#10b981", originalKey: "核心持股 (大型股)" },
@@ -37,10 +36,10 @@ const DEMO_DASHBOARD_DATA = {
         { name: "定存股 (領息資產)", value: 14.0, raw_value: 13778800, color: "#f59e0b", originalKey: "定存股 (領息資產)" },
         { name: "投機/現金資產", value: 10.0, raw_value: 9842000, color: "#94a3b8", originalKey: "投機/現金資產" }
     ],
-    latestSnapshot: { id: "demo-snap-v3", period_name: "2026/2", created_at: new Date().toISOString() },
+    latestSnapshot: { id: "demo-snap-v3", period_name: "2026/9", created_at: new Date().toISOString() },
     snapshotDetails: {
         "demo-snap-v3": {
-            period_name: "2026/2",
+            period_name: "2026/9",
             totalNetWorth: 98420000,
             rawRecords: [
                 { id: "r1", total_twd_value: 17715600, assets: { currency: "USD", asset_type: "rsu", owner: "PY" } },
@@ -51,8 +50,8 @@ const DEMO_DASHBOARD_DATA = {
                 { id: "r6", total_twd_value: 1968400, assets: { currency: "TWD", asset_type: "cash", owner: "Both" } }
             ]
         },
-        "snap-4": {
-            period_name: "2025/5",
+        "snap-3": {
+            period_name: "2026/3",
             totalNetWorth: 84000000,
             rawRecords: [
                 { id: "s4-1", total_twd_value: 50000000, assets: { currency: "USD", asset_type: "stock", owner: "PY" } },
@@ -61,8 +60,8 @@ const DEMO_DASHBOARD_DATA = {
                 { id: "s4-4", total_twd_value: 9000000, assets: { currency: "USD", asset_type: "stock", owner: "Kigo" } }
             ]
         },
-        "snap-3": {
-            period_name: "2024/8",
+        "snap-2": {
+            period_name: "2025/11",
             totalNetWorth: 62000000,
             rawRecords: [
                 { id: "s3-1", total_twd_value: 35000000, assets: { currency: "USD", asset_type: "stock", owner: "PY" } },
@@ -71,22 +70,13 @@ const DEMO_DASHBOARD_DATA = {
                 { id: "s3-4", total_twd_value: 5000000, assets: { currency: "JPY", asset_type: "fixed_deposit", owner: "Kigo" } }
             ]
         },
-        "snap-2": {
-            period_name: "2024/5",
+        "snap-1": {
+            period_name: "2025/5",
             totalNetWorth: 48500000,
             rawRecords: [
                 { id: "s2-1", total_twd_value: 28000000, assets: { currency: "USD", asset_type: "stock", owner: "PY" } },
                 { id: "s2-2", total_twd_value: 10500000, assets: { currency: "TWD", asset_type: "cash", owner: "Both" } },
                 { id: "s2-3", total_twd_value: 10000000, assets: { currency: "USD", asset_type: "rsu", owner: "PY" } }
-            ]
-        },
-        "snap-1": {
-            period_name: "2024/4",
-            totalNetWorth: 42000000,
-            rawRecords: [
-                { id: "s1-1", total_twd_value: 25000000, assets: { currency: "USD", asset_type: "stock", owner: "PY" } },
-                { id: "s1-2", total_twd_value: 10000000, assets: { currency: "TWD", asset_type: "cash", owner: "Both" } },
-                { id: "s1-3", total_twd_value: 7000000, assets: { currency: "USD", asset_type: "rsu", owner: "PY" } }
             ]
         }
     },
@@ -102,7 +92,7 @@ const DEMO_DASHBOARD_DATA = {
 
 const DEMO_REPORT_DATA = {
     summaryCards: [
-        { title: "家庭總資產淨值", amount: 98420000, subtitle: "資料期數：2026/2", borderColor: "border-blue-500" },
+        { title: "家庭總資產淨值", amount: 98420000, subtitle: "資料期數：2026/9", borderColor: "border-blue-500" },
         { title: "PY 資產總計", amount: 44289000, subtitle: "個人獨立帳戶合計", borderColor: "border-emerald-500" },
         { title: "Kigo 資產總計", amount: 29526000, subtitle: "個人獨立帳戶合計", borderColor: "border-amber-400" },
         { title: "Both (共同帳戶)", amount: 24605000, subtitle: "共同家用與投資", borderColor: "border-indigo-500" },
@@ -119,14 +109,48 @@ const DEMO_REPORT_DATA = {
         { symbol: "USD/TWD", price: 31.6, type: "fx" },
         { symbol: "JPY/TWD", price: 0.208, type: "fx" }
     ],
-    periodName: "2026/2"
+    periodName: "2026/9"
+};
+
+const DEMO_DASHBOARD_DATA_EN = {
+    ...DEMO_DASHBOARD_DATA,
+    strategyAllocationData: [
+        { name: "Core Holdings (Mega-cap)", value: 48.0, raw_value: 47241600, color: "#10b981", originalKey: "Core Holdings (Mega-cap)" },
+        { name: "Growth Momentum (Tech)", value: 28.0, raw_value: 27557600, color: "#6366f1", originalKey: "Growth Momentum (Tech)" },
+        { name: "Dividend Stock (Yield)", value: 14.0, raw_value: 13778800, color: "#f59e0b", originalKey: "Dividend Stock (Yield)" },
+        { name: "Speculative / Cash", value: 10.0, raw_value: 9842000, color: "#94a3b8", originalKey: "Speculative / Cash" }
+    ]
+};
+
+const DEMO_REPORT_DATA_EN = {
+    summaryCards: [
+        { title: "Total Net Worth", amount: 98420000, subtitle: "Period: 2026/9", borderColor: "border-blue-500" },
+        { title: "PY Net Worth", amount: 44289000, subtitle: "Individual Accounts Total", borderColor: "border-emerald-500" },
+        { title: "Kigo Net Worth", amount: 29526000, subtitle: "Individual Accounts Total", borderColor: "border-amber-400" },
+        { title: "Both (Joint)", amount: 24605000, subtitle: "Joint Household & Investment", borderColor: "border-indigo-500" },
+    ],
+    assetItems: [
+        { id: 1, owner: "PY", ownerColor: "bg-emerald-100 text-emerald-700", type: "RSU", name: "Global Tech RSU", originalAmount: "2,000 shares (@ $280.00 USD)", ntdAmount: 17715600, category: "Stocks" },
+        { id: 2, owner: "Kigo", ownerColor: "bg-amber-100 text-amber-700", type: "Stock", name: "Semi Giant (2330)", originalAmount: "1,500 shares (@ $1,050.00 TWD)", ntdAmount: 1575000, category: "Stocks" },
+        { id: 3, owner: "Both", ownerColor: "bg-indigo-100 text-indigo-700", type: "Checking", name: "Family Reserve Fund", originalAmount: "$ 8,500,000 (TWD)", ntdAmount: 8500000, category: "Cash" }
+    ],
+    liveMarketData: [
+        { symbol: "MSFT", price: 420.5, type: "stock" },
+        { symbol: "GOOGL", price: 155.1, type: "stock" },
+        { symbol: "TSM", price: 145.2, type: "stock" },
+        { symbol: "USD/TWD", price: 31.6, type: "fx" },
+        { symbol: "JPY/TWD", price: 0.208, type: "fx" }
+    ],
+    periodName: "2026/9"
 };
 
 // ─────────────────────────────────────────────────────────────────
 // LIVE DATA FUNCTIONS
 // ─────────────────────────────────────────────────────────────────
-export async function getLatestDashboardData(): Promise<any> {
-    if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") return DEMO_DASHBOARD_DATA;
+export async function getLatestDashboardData(lang?: string): Promise<any> {
+    if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") {
+        return lang === 'en' ? DEMO_DASHBOARD_DATA_EN : DEMO_DASHBOARD_DATA;
+    }
 
     // 1. Fetch the recent snapshots for trend
     const { data: recentSnapshots, error: snapError } = await supabase
@@ -215,16 +239,15 @@ export async function getLatestDashboardData(): Promise<any> {
     };
 }
 
-export async function getReportData(snapshotId?: string) {
+export async function getReportData(snapshotId?: string, lang?: string) {
     if (process.env.NEXT_PUBLIC_DEMO_MODE === "true") {
         return {
-            ...DEMO_REPORT_DATA,
+            ...(lang === 'en' ? DEMO_REPORT_DATA_EN : DEMO_REPORT_DATA),
             availableSnapshots: [
-                { id: 'demo1', period_name: '2026/2', created_at: '2026-03-09T14:22:44Z' },
-                { id: 'demo2', period_name: '2025/5', created_at: '2025-05-31T23:59:59Z' },
-                { id: 'demo3', period_name: '2024/8', created_at: '2024-08-31T23:59:59Z' },
-                { id: 'demo4', period_name: '2024/5', created_at: '2024-05-31T23:59:59Z' },
-                { id: 'demo5', period_name: '2024/4', created_at: '2024-04-30T23:59:59Z' }
+                { id: 'demo1', period_name: '2026/9', created_at: '2026-09-17T14:22:44Z' },
+                { id: 'demo2', period_name: '2026/3', created_at: '2026-03-31T23:59:59Z' },
+                { id: 'demo3', period_name: '2025/11', created_at: '2025-11-30T23:59:59Z' },
+                { id: 'demo4', period_name: '2025/5', created_at: '2025-05-31T23:59:59Z' }
             ]
         };
     }
