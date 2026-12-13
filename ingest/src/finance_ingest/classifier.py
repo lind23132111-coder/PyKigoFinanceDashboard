@@ -7,6 +7,7 @@ import os
 import re
 from typing import Any
 
+from finance_ingest.auto_lock import classify_and_evaluate_auto_lock, is_multi_category_store
 from finance_ingest.config import RulesConfig
 from finance_ingest.parsers.base import normalize_store_name
 
@@ -120,8 +121,10 @@ def classify_transactions(
     use_llm: bool = True,
     gemini_api_key: str | None = None,
     model_name: str | None = None,
+    db_rules: list[dict[str, Any]] | None = None,
+    confirmed_recurring: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Enrich insert dicts with category_id, paid_for, goal_id, and project_label."""
+    """Enrich insert dicts with category_id, paid_for, goal_id, project_label, and conservative auto-lock."""
     cat_map = _build_lookup(categories)
     goal_map = _build_lookup(goals)
     cat_id_to_name = {v: k for k, v in cat_map.items()}
@@ -130,7 +133,11 @@ def classify_transactions(
     llm_candidates: list[tuple[int, dict[str, Any]]] = []
     results: list[dict[str, Any]] = [dict(tx) for tx in transactions]
 
+    use_v5_auto_lock = db_rules is not None or confirmed_recurring is not None
+    v5_pending: list[tuple[int, dict[str, Any]]] = []
+
     for idx, tx in enumerate(results):
+        tx.setdefault("category_id", None)
         meta = dict(tx.get("metadata") or {})
         rec_rule = meta.get("recurring_rule")
         if isinstance(rec_rule, dict) or meta.get("source_type") == "recurring":
@@ -148,8 +155,12 @@ def classify_transactions(
             tx["metadata"] = meta
             continue
 
+        if use_v5_auto_lock:
+            v5_pending.append((idx, tx))
+            continue
+
         hit = _match_rule(tx, rules)
-        if hit:
+        if hit and (not is_multi_category_store(str(tx.get("store_name") or ""), rules) or (tx.get("metadata") or {}).get("items")):
             cat_id = cat_map.get(hit["category"]) if hit.get("category") else None
             goal_id = goal_map.get(hit["goal_name"]) if hit.get("goal_name") else None
             tx["category_id"] = cat_id
@@ -160,6 +171,20 @@ def classify_transactions(
             tx["metadata"] = meta
         else:
             llm_candidates.append((idx, tx))
+
+    if use_v5_auto_lock and v5_pending:
+        evaluated = classify_and_evaluate_auto_lock(
+            [t for _, t in v5_pending],
+            rules=rules,
+            categories=categories,
+            goals=goals,
+            db_rules=db_rules or [],
+            confirmed_recurring=confirmed_recurring or [],
+        )
+        for (orig_idx, _), ev in zip(v5_pending, evaluated):
+            results[orig_idx] = ev
+            if not ev.get("category_id"):
+                llm_candidates.append((orig_idx, ev))
 
     if use_llm and llm_candidates:
         api_key = gemini_api_key or os.environ.get("GEMINI_API_KEY")
@@ -197,6 +222,9 @@ def classify_transactions(
                     results[orig_idx]["paid_for"] = paid_for
                     results[orig_idx]["goal_id"] = goal_id
                     results[orig_idx]["project_label"] = "goal" if goal_id else "general"
+                    # Conservative mode: Gemini predictions NEVER auto-approve
+                    if use_v5_auto_lock:
+                        results[orig_idx]["is_reviewed"] = False
                     m = dict(results[orig_idx].get("metadata") or {})
                     m["classification"] = {"method": "gemini_batch", "model": model}
                     results[orig_idx]["metadata"] = m

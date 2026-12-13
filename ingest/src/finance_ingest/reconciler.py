@@ -39,6 +39,8 @@ class ExistingExpense:
     einvoice_id: str | None
     reconciliation_status: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    paid_for: str = "Both"
+    is_duplicate: bool = False
 
 
 @dataclass

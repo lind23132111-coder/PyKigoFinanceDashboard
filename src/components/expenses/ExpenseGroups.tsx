@@ -12,10 +12,12 @@ import {
     Target,
     Settings2,
     AlertTriangle,
-    Sparkles
+    Sparkles,
+    Lock
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatSignedTwd, getClassificationMethodHint } from "@/lib/expense-helpers";
+import { isMultiCategoryMerchant, isOpaqueBankDebitName } from "@/lib/rules-helpers";
 import { Expense } from "@/types/expenses";
 import {
     getExpenses,
@@ -23,6 +25,7 @@ import {
     deleteExpense,
     confirmExpensesBulk
 } from "@/app/actions/expenses";
+import { lockMerchantRule } from "@/app/actions/rules";
 
 /**
  * Tab Button Component
@@ -69,7 +72,12 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
     stagedFields?: any
 }) {
     const [showItems, setShowItems] = useState(false);
+    const [lockingRule, setLockingRule] = useState(false);
     const isUnconfirmed = !item.is_reviewed;
+    const isAutoApproved = Boolean(item.is_reviewed && item.metadata?.auto_approved);
+    const isMultiStore = isMultiCategoryMerchant(item.store_name);
+    const isOpaqueDebit = isOpaqueBankDebitName(item.store_name);
+    const canLockMerchant = !isMultiStore && !isOpaqueDebit && Number(item.amount) > 0;
     const isRefund = Number(item.amount) < 0;
     const lineItems = Array.isArray(item.metadata?.items) ? item.metadata.items : [];
     const currentFields = {
@@ -111,6 +119,38 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
         } catch (error: any) {
             console.error("Failed to confirm expense:", error);
             alert(`確認失敗：${error?.message || "未知錯誤"}`);
+        }
+    };
+
+    const handleConfirmAndRemember = async () => {
+        if (!currentFields.category_id) {
+            alert("請先選擇分類，再鎖定這間商戶的自動規則。");
+            return;
+        }
+        setLockingRule(true);
+        try {
+            await updateExpense(item.id, {
+                ...currentFields,
+                project_label: currentFields.goal_id ? 'goal' : 'general',
+                is_reviewed: true,
+            });
+            const res = await lockMerchantRule({
+                store_name: currentFields.store_name,
+                category_id: currentFields.category_id,
+                paid_for: (currentFields.paid_for === 'Kigo' || currentFields.paid_for === 'PY' ? currentFields.paid_for : 'Both'),
+                goal_id: currentFields.goal_id || null,
+            });
+            if (res.skippedReason) {
+                alert(`已確認該筆支出（規則未建立：${res.skippedReason}）`);
+            } else if (res.autoLockedOthers > 0) {
+                alert(`已記住「${currentFields.store_name}」，並順便自動鎖定另外 ${res.autoLockedOthers} 筆同規則待審帳務！`);
+            }
+            onUpdate();
+        } catch (error: any) {
+            console.error("Failed to lock merchant rule:", error);
+            alert(`鎖定規則失敗：${error?.message || "未知錯誤"}`);
+        } finally {
+            setLockingRule(false);
         }
     };
 
@@ -174,6 +214,14 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                             />
                             {isUnconfirmed && (
                                 <span className="bg-amber-100 text-amber-700 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider uppercase flex-shrink-0">待確認</span>
+                            )}
+                            {isAutoApproved && (
+                                <span
+                                    title="由確定規則或發票品項自動鎖定（免手動審核）"
+                                    className="inline-flex items-center gap-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black px-1.5 py-0.5 rounded-full tracking-wider flex-shrink-0"
+                                >
+                                    <Lock className="w-2.5 h-2.5" /> 自動鎖定
+                                </span>
                             )}
                             {item.is_duplicate && (
                                 <span
@@ -326,12 +374,33 @@ export const ExpenseItemCard = memo(function ExpenseItemCard({
                 </div>
 
                 {isUnconfirmed && !isBatchMode && (
-                    <button
-                        onClick={handleConfirmSingle}
-                        className="w-full py-2 bg-indigo-600 text-white rounded-xl text-[10px] font-black shadow-lg shadow-indigo-200 animate-in fade-in slide-in-from-bottom-2 flex items-center justify-center gap-2"
-                    >
-                        CONFIRM TRANSACTION
-                    </button>
+                    <div className="flex flex-col gap-1.5">
+                        <div className="flex gap-2">
+                            <button
+                                onClick={handleConfirmSingle}
+                                className="flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[10px] font-black shadow-lg shadow-indigo-200 animate-in fade-in slide-in-from-bottom-2 flex items-center justify-center gap-1.5 transition-colors"
+                            >
+                                確認交易
+                            </button>
+                            {canLockMerchant && (
+                                <button
+                                    type="button"
+                                    disabled={lockingRule || !currentFields.category_id}
+                                    onClick={handleConfirmAndRemember}
+                                    title={!currentFields.category_id ? "請先選擇分類" : "確認此筆並將此商戶鎖定為未來自動通關規則（< NT$3,000）"}
+                                    className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-200 disabled:text-gray-400 text-white rounded-xl text-[10px] font-black shadow-md flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
+                                >
+                                    <Lock className="w-3 h-3" />
+                                    {lockingRule ? "鎖定中..." : "確認並記住此店"}
+                                </button>
+                            )}
+                        </div>
+                        {isMultiStore && (
+                            <p className="text-[10px] text-amber-600 font-bold text-center">
+                                多通路商戶不鎖定店名，改依電子發票品項自動判斷
+                            </p>
+                        )}
+                    </div>
                 )}
             </div>
         </div>

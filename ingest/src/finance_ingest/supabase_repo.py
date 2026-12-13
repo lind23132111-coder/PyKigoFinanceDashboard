@@ -135,7 +135,7 @@ class SupabaseRepo:
         rows = self._get_all(
             "expenses",
             {
-                "select": "id,date,store_name,amount,paid_by,is_reviewed,einvoice_id,reconciliation_status,metadata",
+                "select": "id,date,store_name,amount,paid_by,paid_for,is_reviewed,is_duplicate,einvoice_id,reconciliation_status,metadata",
                 "is_dismissed": "eq.false",
                 "date": f"gte.{since_date}",
             },
@@ -151,6 +151,8 @@ class SupabaseRepo:
                 einvoice_id=r.get("einvoice_id"),
                 reconciliation_status=str(r.get("reconciliation_status") or "none"),
                 metadata=r.get("metadata") or {},
+                paid_for=str(r.get("paid_for") or "Both"),
+                is_duplicate=bool(r.get("is_duplicate")),
             )
             for r in rows
         ]
@@ -298,3 +300,62 @@ class SupabaseRepo:
         )
         r.raise_for_status()
         return len(r.json() or [])
+
+    def get_classification_rules(self) -> list[dict[str, Any]]:
+        """Fetch all classification_rules ordered by priority."""
+        try:
+            return self._get_all(
+                "classification_rules",
+                {"select": "*", "order": "priority.asc,created_at.asc"},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (400, 404):
+                return []
+            raise
+
+    def insert_classification_rules_ignore_existing(self, payloads: list[dict[str, Any]]) -> int:
+        """Insert new classification rules idempotently without overwriting user edits."""
+        if not payloads:
+            return 0
+        r = self._client.post(
+            f"{self.base_url}/classification_rules",
+            params={"on_conflict": "rule_key"},
+            headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+            json=payloads,
+        )
+        r.raise_for_status()
+        return len(r.json() or [])
+
+    def get_unreviewed_automated_expenses(self) -> list[dict[str, Any]]:
+        """Fetch all active unreviewed automated expenses for retroactive rule evaluation."""
+        return self._get_all(
+            "expenses",
+            {
+                "select": "id,date,store_name,amount,currency,category_id,project_label,goal_id,paid_by,paid_for,is_reviewed,is_automated,is_duplicate,is_dismissed,metadata",
+                "is_automated": "eq.true",
+                "is_reviewed": "eq.false",
+                "is_dismissed": "eq.false",
+                "order": "date.desc",
+            },
+        )
+
+    def get_human_reviewed_expenses(self) -> list[dict[str, Any]]:
+        """Fetch all reviewed active expenses for 2x consecutive rule learning."""
+        return self._get_all(
+            "expenses",
+            {
+                "select": "id,date,store_name,amount,category_id,paid_by,paid_for,is_reviewed,is_dismissed,metadata,created_at",
+                "is_reviewed": "eq.true",
+                "is_dismissed": "eq.false",
+                "order": "date.asc",
+            },
+        )
+
+    def patch_expense_fields(self, expense_id: str, patch: dict[str, Any]) -> None:
+        """Patch classification / auto-lock fields on a single unreviewed expense."""
+        r = self._client.patch(
+            f"{self.base_url}/expenses",
+            params={"id": f"eq.{expense_id}", "is_reviewed": "eq.false"},
+            json=patch,
+        )
+        r.raise_for_status()

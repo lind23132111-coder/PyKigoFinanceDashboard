@@ -334,6 +334,15 @@ export function getClassificationMethodHint(
 ): string | null {
     const normalized = typeof method === "string" ? method.trim().toLowerCase() : "";
     if (!normalized) return null;
+    if (normalized === "db_rule") {
+        return "商戶規則";
+    }
+    if (normalized === "item_rule") {
+        return "品項規則";
+    }
+    if (normalized === "confirmed_recurring") {
+        return "已確認固定";
+    }
     if (normalized === "rule" || normalized === "rules" || normalized === "rules_yaml") {
         return "規則";
     }

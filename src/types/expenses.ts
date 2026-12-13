@@ -55,6 +55,9 @@ export interface ExpenseMetadata {
         rule_id?: string;
     };
     duplicate_of_id?: string | null;
+    auto_approved?: boolean;
+    auto_approve_reason?: string;
+    auto_approve_blocked_reason?: string;
     [key: string]: unknown;
 }
 
@@ -140,6 +143,32 @@ export interface RecurringBill {
     end_date?: string | null;
     notes?: string | null;
     metadata?: Record<string, unknown>;
+    created_at: string;
+    updated_at: string;
+}
+
+export type ClassificationRuleTarget = 'merchant' | 'item';
+export type ClassificationRuleMatchType = 'exact' | 'contains' | 'regex';
+export type ClassificationRuleOrigin = 'seed' | 'user_locked' | 'auto_learned';
+
+export interface ClassificationRule {
+    id: string;
+    rule_key: string;
+    match_target: ClassificationRuleTarget;
+    match_type: ClassificationRuleMatchType;
+    pattern: string;
+    display_label?: string | null;
+    category_id: string;
+    paid_for: 'Both' | 'Kigo' | 'PY';
+    goal_id?: string | null;
+    auto_approve: boolean;
+    max_auto_amount?: number | null;
+    origin: ClassificationRuleOrigin;
+    priority: number;
+    enabled: boolean;
+    hit_count: number;
+    last_matched_at?: string | null;
+    notes?: string | null;
     created_at: string;
     updated_at: string;
 }

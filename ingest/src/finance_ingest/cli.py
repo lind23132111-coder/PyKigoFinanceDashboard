@@ -17,6 +17,11 @@ import sys
 from typing import Any
 from dotenv import load_dotenv
 
+from finance_ingest.auto_lock import (
+    build_seed_rules,
+    classify_and_evaluate_auto_lock,
+    detect_auto_learned_rules,
+)
 from finance_ingest.classifier import classify_transactions
 from finance_ingest.config import (
     AccountsConfig,
@@ -371,6 +376,8 @@ def _ingest_parsed_result(
     allow_checksum_mismatch: bool,
     health: dict[str, Any],
     skipped_transfer_refs: dict[tuple[str, str, int], int] | None = None,
+    db_rules: list[dict[str, Any]] | None = None,
+    confirmed_recurring: list[dict[str, Any]] | None = None,
 ) -> tuple[str, bool, bool, list[ExistingExpense]]:
     """Run checksum -> transfer filter -> reconcile -> classify -> DB atomic RPC for one parsed source."""
     parser_id = parsed.parser_id
@@ -449,6 +456,12 @@ def _ingest_parsed_result(
         existing_expenses=existing,
         rules=rules,
     )
+    if db_rules is None:
+        db_rules = repo.get_classification_rules() if hasattr(repo, "get_classification_rules") else []
+    if confirmed_recurring is None:
+        all_rec = repo.get_recurring_bills() if hasattr(repo, "get_recurring_bills") else []
+        confirmed_recurring = [r for r in all_rec if isinstance(r, dict) and r.get("status") == "confirmed"]
+
     classified_inserts = classify_transactions(
         plan.inserts,
         rules=rules,
@@ -457,6 +470,8 @@ def _ingest_parsed_result(
         recent_reviewed=recent_reviewed,
         use_llm=use_llm,
         gemini_api_key=gemini_key,
+        db_rules=db_rules,
+        confirmed_recurring=confirmed_recurring,
     )
 
     # Re-classify unreviewed expenses enriched with e-invoice line items
@@ -473,6 +488,9 @@ def _ingest_parsed_result(
                 "amount": float(target_exp.amount),
                 "currency": "TWD",
                 "paid_by": target_exp.paid_by,
+                "paid_for": getattr(target_exp, "paid_for", "Both") or "Both",
+                "is_reviewed": False,
+                "is_duplicate": bool(getattr(target_exp, "is_duplicate", False)),
                 "metadata": {**target_exp.metadata, "items": patch_items},
             }))
     if reclass_targets:
@@ -484,12 +502,23 @@ def _ingest_parsed_result(
             recent_reviewed=recent_reviewed,
             use_llm=use_llm,
             gemini_api_key=gemini_key,
+            db_rules=db_rules,
+            confirmed_recurring=confirmed_recurring,
         )
         for (r_idx, _), new_cls in zip(reclass_targets, reclassified):
             if new_cls.get("category_id"):
+                merged_patch = dict(enriched_reconciles[r_idx].get("metadata_patch") or {})
+                new_meta = new_cls.get("metadata") or {}
+                if new_meta.get("classification"):
+                    merged_patch["classification"] = new_meta["classification"]
+                if new_cls.get("is_reviewed") is True and new_meta.get("auto_approved") is True:
+                    merged_patch["auto_approved"] = True
+                    merged_patch["auto_approve_reason"] = new_meta.get("auto_approve_reason")
                 enriched_reconciles[r_idx] = {
                     **enriched_reconciles[r_idx],
                     "suggested_category_id": new_cls["category_id"],
+                    "auto_approve": bool(new_cls.get("is_reviewed") is True and new_meta.get("auto_approved") is True),
+                    "metadata_patch": merged_patch,
                 }
 
     if dry_run:
@@ -1358,6 +1387,122 @@ def cmd_detect_recurring(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_apply_rules(args: argparse.Namespace) -> int:
+    """Seed deterministic rules, learn 2x human rules, and conservatively auto-lock unreviewed expenses."""
+    _, rules = _load_configs()
+    repo = _make_repo(args.schema)
+    try:
+        categories = repo.get_categories()
+        goals = repo.get_goals()
+        existing_rules = repo.get_classification_rules()
+        confirmed_recurring = [
+            r for r in repo.get_recurring_bills() if isinstance(r, dict) and r.get("status") == "confirmed"
+        ]
+
+        seeded_count = 0
+        if args.seed:
+            seed_payloads = build_seed_rules(rules, categories)
+            if not args.dry_run and seed_payloads:
+                seeded_count = repo.insert_classification_rules_ignore_existing(seed_payloads)
+            else:
+                existing_keys = {str(r.get("rule_key") or "") for r in existing_rules}
+                seeded_count = sum(1 for p in seed_payloads if p["rule_key"] not in existing_keys)
+                existing_rules = list(existing_rules) + [p for p in seed_payloads if p["rule_key"] not in existing_keys]
+            if not args.dry_run:
+                existing_rules = repo.get_classification_rules()
+
+        learned_count = 0
+        learned_payloads: list[dict[str, Any]] = []
+        if args.learn:
+            human_reviewed = repo.get_human_reviewed_expenses()
+            learned_payloads = detect_auto_learned_rules(
+                human_reviewed,
+                rules=rules,
+                existing_rules=existing_rules,
+            )
+            if not args.dry_run and learned_payloads:
+                learned_count = repo.insert_classification_rules_ignore_existing(learned_payloads)
+                existing_rules = repo.get_classification_rules()
+            else:
+                learned_count = len(learned_payloads)
+                existing_rules = list(existing_rules) + learned_payloads
+
+        unreviewed = repo.get_unreviewed_automated_expenses()
+        evaluated = classify_and_evaluate_auto_lock(
+            unreviewed,
+            rules=rules,
+            categories=categories,
+            goals=goals,
+            db_rules=existing_rules,
+            confirmed_recurring=confirmed_recurring,
+        )
+
+        auto_locked = 0
+        repaired_category = 0
+        by_method: dict[str, int] = defaultdict(int)
+        by_blocked: dict[str, int] = defaultdict(int)
+
+        for orig, ev in zip(unreviewed, evaluated):
+            orig_cat = orig.get("category_id")
+            new_cat = ev.get("category_id")
+            will_lock = bool(ev.get("is_reviewed") is True and (ev.get("metadata") or {}).get("auto_approved") is True)
+            cat_changed = bool(new_cat and new_cat != orig_cat)
+            paid_for_changed = bool(ev.get("paid_for") and ev.get("paid_for") != orig.get("paid_for"))
+
+            if will_lock:
+                auto_locked += 1
+                method = str(((ev.get("metadata") or {}).get("classification") or {}).get("method") or "rule")
+                by_method[method] += 1
+            else:
+                reason = str((ev.get("metadata") or {}).get("auto_approve_blocked_reason") or "unmatched")
+                by_blocked[reason] += 1
+
+            if cat_changed:
+                repaired_category += 1
+
+            if not args.dry_run and (will_lock or cat_changed or paid_for_changed):
+                patch: dict[str, Any] = {
+                    "category_id": new_cat,
+                    "paid_for": ev.get("paid_for") or orig.get("paid_for") or "Both",
+                    "goal_id": ev.get("goal_id"),
+                    "project_label": ev.get("project_label") or orig.get("project_label") or "general",
+                    "metadata": ev.get("metadata") or {},
+                }
+                if will_lock:
+                    patch["is_reviewed"] = True
+                repo.patch_expense_fields(str(orig["id"]), patch)
+
+        summary = {
+            "schema": args.schema,
+            "dry_run": bool(args.dry_run),
+            "seeded_rules": seeded_count,
+            "learned_rules": learned_count,
+            "learned_rule_keys": [p["rule_key"] for p in learned_payloads],
+            "total_rules_active": sum(1 for r in existing_rules if r.get("enabled", True)),
+            "scanned_unreviewed": len(unreviewed),
+            "auto_locked": auto_locked,
+            "repaired_category": repaired_category,
+            "remaining_unreviewed": len(unreviewed) - auto_locked,
+            "auto_locked_by_method": dict(by_method),
+            "remaining_by_reason": dict(by_blocked),
+        }
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            tag = "[DRY-RUN] " if args.dry_run else ""
+            print(
+                f"{tag}apply-rules ({args.schema}): "
+                f"seeded={seeded_count}, learned={learned_count}, active_rules={summary['total_rules_active']}, "
+                f"scanned={len(unreviewed)}, auto_locked={auto_locked}, repaired_cat={repaired_category}, "
+                f"remaining_unreviewed={summary['remaining_unreviewed']}"
+            )
+            print(f"  auto_locked_by_method: {dict(by_method)}")
+            print(f"  remaining_by_reason:   {dict(by_blocked)}")
+    finally:
+        repo.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="finance-ingest")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1402,6 +1547,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--dry-run", action="store_true")
     p_rec.add_argument("--json", action="store_true")
     p_rec.set_defaults(func=cmd_detect_recurring)
+
+    p_rules = sub.add_parser("apply-rules", help="Seed/learn deterministic rules and conservatively auto-lock qualifying unreviewed expenses")
+    p_rules.add_argument("--schema", choices=["dev", "public"], default="dev")
+    p_rules.add_argument("--seed", action="store_true", help="Idempotently insert seed item/merchant rules without overwriting user overrides")
+    p_rules.add_argument("--learn", action="store_true", help="Promote merchants with >=2 consecutive identical human reviews")
+    p_rules.add_argument("--dry-run", action="store_true")
+    p_rules.add_argument("--json", action="store_true")
+    p_rules.set_defaults(func=cmd_apply_rules)
 
     return p
 

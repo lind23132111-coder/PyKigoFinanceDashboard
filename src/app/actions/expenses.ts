@@ -10,6 +10,7 @@ import {
     sanitizeIngestionAnomalies,
     sanitizeExpenseUpdatePayload,
 } from "@/lib/expense-helpers";
+import { tryAutoLearnFromConfirmedExpenses } from "@/app/actions/rules";
 
 function isMissingV3ColumnError(error: any): boolean {
     const msg = String(error?.message || error?.details || "");
@@ -234,7 +235,11 @@ export async function updateExpense(id: string, updates: Partial<Expense>) {
 
     const { data, error } = await supabase.from('expenses').update(sanitizedUpdates).eq('id', id).select().single();
     if (error) throw error;
-    return data as Expense;
+    const saved = data as Expense;
+    if (sanitizedUpdates.is_reviewed === true) {
+        await tryAutoLearnFromConfirmedExpenses([saved]);
+    }
+    return saved;
 }
 
 export async function deleteExpense(id: string) {
@@ -316,7 +321,9 @@ export async function confirmExpenses(ids: string[], commonUpdates: Partial<Expe
         .in('id', ids)
         .select();
     if (error) throw error;
-    return data as Expense[];
+    const saved = data as Expense[];
+    await tryAutoLearnFromConfirmedExpenses(saved);
+    return saved;
 }
 
 export async function batchConfirmExpenses(ids: string[]) {
@@ -345,6 +352,7 @@ export async function confirmExpensesBulk(items: { id: string, updates: Partial<
         if (error) throw error;
         return data;
     }));
+    await tryAutoLearnFromConfirmedExpenses(results as Expense[]);
     return results;
 }
 
