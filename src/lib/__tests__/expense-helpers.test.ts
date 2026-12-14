@@ -189,6 +189,7 @@ describe("sanitizeIngestionAnomalies", () => {
             "hsbc_stmt",
             "taishin_cc_stmt",
             "taishin_bank_stmt",
+            "taishin_richart_xls",
             "sc_bank_stmt",
             "sc_cc_stmt",
             "sc_transfer_tx",

@@ -42,6 +42,7 @@ SOURCE_LABELS: dict[str, str] = {
     "sc_bank_stmt": "渣打活存",
     "sinopac_bank_stmt": "永豐活存",
     "taishin_bank_stmt": "台新活存",
+    "taishin_richart_xls": "台新Richart活存",
     "landbank_bank_stmt": "土銀數存",
     "utility_ebill": "電子帳單事件",
     "public_db": "歷史帳目",

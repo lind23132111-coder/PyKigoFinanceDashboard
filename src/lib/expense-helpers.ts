@@ -130,6 +130,7 @@ const PARSER_LABELS: Record<string, string> = {
     hsbc_stmt: "滙豐銀行綜合對帳單",
     taishin_cc_stmt: "台新信用卡月結帳單",
     taishin_bank_stmt: "台新銀行綜合對帳單",
+    taishin_richart_xls: "台新 Richart 帳務明細",
     sc_bank_stmt: "渣打銀行綜合月結單",
     sc_cc_stmt: "渣打信用卡月結帳單",
     sc_transfer_tx: "渣打網銀轉帳通知",

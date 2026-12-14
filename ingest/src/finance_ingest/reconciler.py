@@ -461,8 +461,9 @@ def reconcile_source(
         seq_index = seq_counter[seq_key]
         seq_counter[seq_key] += 1
 
-        fp = compute_fingerprint(parser_id, owner, period_or_ext, tx.date, tx.amount, tx.store_name, seq_index)
-        meta = _base_metadata(tx, parser_id, period_or_ext)
+        fp_period = tx.date[:7] if parser_id == "taishin_richart_xls" else period_or_ext
+        fp = compute_fingerprint(parser_id, owner, fp_period, tx.date, tx.amount, tx.store_name, seq_index)
+        meta = _base_metadata(tx, parser_id, fp_period)
 
         # Case 0: Voided e-invoice marks existing row rather than inserting
         if tx.source_type == "mof_einvoice" and tx.raw_flags.get("is_voided"):
@@ -742,6 +743,28 @@ def reconcile_source(
 
         # Case 3: Bank monthly statement reconciles provisional transfers
         if tx.source_type == "bank_stmt":
+            # Rolling multi-month exports (e.g. taishin_richart_xls) overlap prior exports: skip already-ingested rows
+            if parser_id == "taishin_richart_xls":
+                prior_richart_pool = [
+                    e
+                    for e in same_owner
+                    if e.metadata.get("parser_id") == "taishin_richart_xls"
+                    and abs(tx.amount - e.amount) == Decimal("0")
+                ]
+                prior_hit = _find_best_candidate(
+                    tx,
+                    prior_richart_pool,
+                    consumed_ids,
+                    max_days=0,
+                    allow_fx=False,
+                    min_similarity=95.0,
+                    require_bank=tx.bank,
+                    aliases=aliases,
+                )
+                if prior_hit:
+                    consumed_ids.add(prior_hit[0].id)
+                    continue
+
             prov_pool = [e for e in same_owner if e.reconciliation_status == "provisional"]
             # SC /Type3 PDF lacks CJK descriptions ("渣打活存支出"), so allow same-bank exact amount match
             bank_min_sim = 0.0 if parser_id == "sc_bank_stmt" else 40.0

@@ -74,7 +74,11 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
     if "hsbc@notification.hsbc.com.tw" in s_from and ("電子對帳單" in subj or "Statement" in subj):
         return "hsbc_stmt"
 
-    # 5. Taishin (台新)
+    # 5. Taishin (台新 & Richart)
+    if "richart@richart.tw" in s_from:
+        if "帳務明細" in subj:
+            return "taishin_richart_xls"
+        return "excluded_list"
     if "webmaster@bhurecv.taishinbank.com.tw" in s_from:
         if "台新信用卡行動帳單" in subj:
             return "excluded_list"

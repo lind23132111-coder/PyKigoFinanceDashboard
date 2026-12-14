@@ -9,12 +9,14 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import getpass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
 from typing import Any
+import zipfile
 from dotenv import load_dotenv
 
 from finance_ingest.auto_lock import (
@@ -75,13 +77,14 @@ from finance_ingest.parsers.sinopac import (
     parse_sinopac_dawho_tx_html,
 )
 from finance_ingest.parsers.taishin import (
+    parse_richart_xls_bytes,
     parse_taishin_bank_stmt_text,
     parse_taishin_cc_stmt_text,
 )
 from finance_ingest.reconciler import ExistingExpense, reconcile_source, sort_sources_for_processing
 from finance_ingest.router import route_gmail_message
 from finance_ingest.supabase_repo import SupabaseRepo
-from finance_ingest.transfer_filter import filter_non_expenses
+from finance_ingest.transfer_filter import filter_non_expenses, partition_transactions
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 INGEST_ROOT = REPO_ROOT / "ingest"
@@ -93,7 +96,7 @@ DEFAULT_CUTOVER_DATE = "2026-04-01"
 GMAIL_KEYWORDS = (
     "電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 "
     "OR DAWHO OR 台幣存款轉帳 OR 台幣轉帳預約 OR 發票彙整 "
-    "OR 交易明細 OR 代扣繳 OR 火險 OR 地震險 OR 房貸 OR 利率"
+    "OR 交易明細 OR 帳務明細 OR 代扣繳 OR 火險 OR 地震險 OR 房貸 OR 利率"
 )
 GMAIL_CANDIDATE_QUERY_TEMPLATE = f"({GMAIL_KEYWORDS}) after:{{since_slash}}"
 
@@ -117,6 +120,7 @@ SUPPORTED_GMAIL_PARSERS = {
     "hsbc_stmt",
     "taishin_cc_stmt",
     "taishin_bank_stmt",
+    "taishin_richart_xls",
     "sc_bank_stmt",
     "sc_cc_stmt",
     "sc_transfer_tx",
@@ -132,6 +136,7 @@ PARSER_PASSWORD_ROLE = {
     "hsbc_stmt": "hsbc_stmt",
     "taishin_cc_stmt": "taishin_cc",
     "taishin_bank_stmt": "id_upper",
+    "taishin_richart_xls": "id_upper",
     "sc_bank_stmt": "id_upper",
     "sc_cc_stmt": "id_upper",
     "dbs_cc_stmt": "dbs_cc",
@@ -157,6 +162,7 @@ PARSER_SOURCE_TYPE = {
     "sinopac_bank_stmt": "bank_stmt",
     "sc_bank_stmt": "bank_stmt",
     "taishin_bank_stmt": "bank_stmt",
+    "taishin_richart_xls": "bank_stmt",
     "landbank_bank_stmt": "bank_stmt",
     "mof_einvoice": "mof_einvoice",
 }
@@ -329,6 +335,28 @@ def _parse_gmail_item(
             raise ValueError("MOF e-invoice email missing attachment")
         return parse_mof_einvoice_bytes(attachment_bytes, owner=owner_lit)
 
+    if parser_id == "taishin_richart_xls":
+        if not attachment_bytes:
+            raise ValueError("taishin_richart_xls email missing attachment")
+        role = PARSER_PASSWORD_ROLE.get(parser_id)
+        pwd_richart: str | None = None
+        if role:
+            kc_key = owner_cfg.keychain_keys.get(role)
+            if not kc_key:
+                raise KeychainNotFoundError(f"No keychain key mapping for {owner_cfg.owner}.{role}")
+            pwd_richart = get_secret(kc_key)
+        xls_bytes = attachment_bytes
+        if zipfile.is_zipfile(io.BytesIO(attachment_bytes)):
+            with zipfile.ZipFile(io.BytesIO(attachment_bytes)) as zf:
+                xls_member = next((n for n in zf.namelist() if n.lower().endswith(".xls")), None)
+                if not xls_member:
+                    raise ValueError("Richart zip missing .xls entry")
+                try:
+                    xls_bytes = zf.read(xls_member, pwd=(pwd_richart.encode("utf-8") if pwd_richart else None))
+                except RuntimeError as exc:
+                    raise InvalidPdfPasswordError(f"Failed to decrypt Richart zip: {exc}") from exc
+        return parse_richart_xls_bytes(xls_bytes, owner=owner_lit)
+
     if not attachment_bytes:
         raise ValueError(f"{parser_id} email missing PDF attachment")
     role = PARSER_PASSWORD_ROLE.get(parser_id)
@@ -407,18 +435,98 @@ def _ingest_parsed_result(
             notify_macos("Finance Ingest Checksum 異常", f"{owner_cfg.owner} {parser_id} 帳單總額驗算不符")
         return "checksum_mismatch", True, False, existing
 
-    kept, skipped = filter_non_expenses(parsed.transactions, accounts)
+    kept, skipped, couple_settlements = partition_transactions(
+        parsed.transactions,
+        accounts,
+        owner=owner_cfg.owner,
+    )
 
     # Enforce automation cutover date (default 2026-04-01; pre-cutover ledger was manually reconciled)
-    cutover_skipped: list[ParsedTransaction] = []
+    cutover_skipped: list[Any] = []
     if cutover_date:
-        post_cutover: list[ParsedTransaction] = []
+        post_cutover = []
         for tx in kept:
             if tx.date < cutover_date:
                 cutover_skipped.append(tx)
             else:
                 post_cutover.append(tx)
         kept = post_cutover
+
+        post_cutover_settlements = []
+        for tx, reason, partner in couple_settlements:
+            if tx.date < cutover_date:
+                cutover_skipped.append(tx)
+            else:
+                post_cutover_settlements.append((tx, reason, partner))
+        couple_settlements = post_cutover_settlements
+
+    # Record verified couple-to-couple transfers directly into settlements (idempotent + ±2d manual dedup)
+    settlements_inserted = 0
+    if couple_settlements:
+        existing_settlements = (
+            repo.get_existing_settlements()
+            if hasattr(repo, "get_existing_settlements")
+            else []
+        )
+        if not isinstance(existing_settlements, list):
+            existing_settlements = []
+        seen_fps: set[str] = {
+            str(s.get("source_fingerprint"))
+            for s in existing_settlements
+            if isinstance(s, dict) and s.get("source_fingerprint")
+        }
+        settle_seq: dict[tuple[str, str, str, int], int] = defaultdict(int)
+        for tx, _reason, partner in couple_settlements:
+            amt_cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
+            seq_key = (owner_cfg.owner, partner, tx.date, amt_cents)
+            seq_idx = settle_seq[seq_key]
+            settle_seq[seq_key] += 1
+            fp = f"v1:settlement:{owner_cfg.owner}->{partner}:{tx.date}:{amt_cents}:{seq_idx}"
+            if fp in seen_fps:
+                continue
+
+            # Check ±2 day manual settlement dedup (same payer, payee, amount, no source_fingerprint)
+            tx_dt = date.fromisoformat(tx.date)
+            matched_manual = False
+            for ex in existing_settlements:
+                if not isinstance(ex, dict) or ex.get("source_fingerprint"):
+                    continue
+                if str(ex.get("payer") or "").upper() != owner_cfg.owner.upper():
+                    continue
+                if str(ex.get("payee") or "").upper() != partner.upper():
+                    continue
+                try:
+                    ex_amt = Decimal(str(ex.get("amount") or "0"))
+                    ex_dt = date.fromisoformat(str(ex.get("settlement_date") or "")[:10])
+                except Exception:
+                    continue
+                if abs(ex_amt - tx.amount) <= Decimal("1") and abs((tx_dt - ex_dt).days) <= 2:
+                    matched_manual = True
+                    break
+            if matched_manual:
+                continue
+
+            note_parts = [p for p in (tx.bank, tx.store_name) if p]
+            settle_payload = {
+                "settlement_date": tx.date,
+                "amount": float(tx.amount),
+                "payer": owner_cfg.owner,
+                "payee": partner,
+                "project_label": "all",
+                "goal_id": None,
+                "notes": f"自動偵測夫妻互轉：{' '.join(note_parts)}"[:160],
+                "source_fingerprint": fp,
+            }
+            if dry_run:
+                print(
+                    f"[DRY-RUN SETTLEMENT] {owner_cfg.owner}->{partner} {tx.date} "
+                    f"NT${tx.amount} ({tx.store_name})"
+                )
+            elif hasattr(repo, "upsert_couple_settlement"):
+                if repo.upsert_couple_settlement(settle_payload):
+                    settlements_inserted += 1
+                    seen_fps.add(fp)
+                    health["settlements_inserted"] = int(health.get("settlements_inserted", 0)) + 1
 
     # For SC /Type3 PDF (which lacks CJK counterparty text), suppress rows already filtered via sc_transfer_tx
     if parser_id == "sc_bank_stmt" and skipped_transfer_refs:
@@ -433,10 +541,11 @@ def _ingest_parsed_result(
                 still_kept.append(tx)
         kept = still_kept
 
-    # Record filtered bank_tx transfers so subsequent sc_bank_stmt can suppress matching own-account debits
+    # Record filtered bank_tx transfers (including couple settlements) so subsequent sc_bank_stmt can suppress duplicates
     skipped_ref_entries: list[dict[str, Any]] = []
     if parser_id in ("sc_transfer_tx", "sinopac_dawho_tx"):
-        for tx, reason in skipped:
+        all_suppressed = list(skipped) + [(tx, reason) for tx, reason, _ in couple_settlements]
+        for tx, reason in all_suppressed:
             cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
             entry = {
                 "kind": "skipped_transfer_ref",
@@ -452,8 +561,11 @@ def _ingest_parsed_result(
 
     checksum_payload = [c.to_dict() for c in parsed.checksums] + skipped_ref_entries
 
-    if not kept and (skipped or cutover_skipped):
-        status_skip = "skipped_transfer" if skipped else "skipped_excluded"
+    if not kept and (skipped or cutover_skipped or couple_settlements):
+        if couple_settlements:
+            status_skip = "processed"
+        else:
+            status_skip = "skipped_transfer" if skipped else "skipped_excluded"
         if not dry_run:
             repo.ingest_source_batch(
                 {
@@ -466,6 +578,8 @@ def _ingest_parsed_result(
                 [],
                 [],
             )
+            if status_skip == "processed":
+                health["sources_processed"] = int(health.get("sources_processed", 0)) + 1
         return status_skip, False, False, existing
 
     known_einvoice_ids = (
@@ -652,6 +766,7 @@ def _run_gmail_for_owner(
         })
 
     ordered = sort_sources_for_processing(candidates)
+    seen_richart_hashes: set[str] = set()
 
     for item in ordered:
         mid = item["mid"]
@@ -693,6 +808,13 @@ def _run_gmail_for_owner(
                 )
                 if target_att:
                     att_bytes = client.download_attachment(mid, target_att.attachment_id)
+            elif parser_id == "taishin_richart_xls":
+                target_att = next(
+                    (a for a in attachments if a.filename.lower().endswith((".zip", ".xls"))),
+                    attachments[0] if attachments else None,
+                )
+                if target_att:
+                    att_bytes = client.download_attachment(mid, target_att.attachment_id)
             elif parser_id in PARSER_PASSWORD_ROLE:
                 target_att = next(
                     (
@@ -708,6 +830,12 @@ def _run_gmail_for_owner(
 
             if att_bytes:
                 src_base["content_hash"] = hashlib.sha256(att_bytes).hexdigest()
+                if parser_id == "taishin_richart_xls":
+                    if src_base["content_hash"] in seen_richart_hashes:
+                        if not args.dry_run:
+                            repo.ingest_source_batch({**src_base, "status": "skipped_duplicate"}, [], [])
+                        continue
+                    seen_richart_hashes.add(src_base["content_hash"])
 
             parsed = _parse_gmail_item(
                 parser_id=parser_id,

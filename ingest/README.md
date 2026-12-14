@@ -59,7 +59,7 @@ Keychain keys under service `com.kigochen.finance-ingest`:
 
 ### Channel 1: `gmail`
 - **Phase 1**: `mof_einvoice`, `sinopac_cc_instant` (TWD & FX), `sinopac_cc_stmt`, `sinopac_dawho_tx`, `sinopac_bank_stmt`, `hsbc_cc_instant` (Format A & Format B TWD; unconverted FX skipped safely), `hsbc_stmt`, `taishin_cc_stmt`, `sc_bank_stmt`, `sc_transfer_tx`.
-- **Phase 2**: `dbs_cc_stmt` (`dbs_cc` pwd), `cathay_cc_stmt` (`id_upper`), `sc_cc_stmt` (`id_upper`), `taishin_bank_stmt` (`id_upper`), `landbank_bank_stmt` (`id_upper`), `sinopac_autodebit` (HTML `成功` only, excludes card-pay), `ctbc_mortgage` (HTML insurance debit events + rate/disbursement `notified_reminder`).
+- **Phase 2**: `dbs_cc_stmt` (`dbs_cc` pwd), `cathay_cc_stmt` (`id_upper`), `sc_cc_stmt` (`id_upper`), `taishin_bank_stmt` (`id_upper`), `taishin_richart_xls` (encrypted `.zip` -> `.xls`, `id_upper`), `landbank_bank_stmt` (`id_upper`), `sinopac_autodebit` (HTML `成功` only, excludes card-pay), `ctbc_mortgage` (HTML insurance debit events + rate/disbursement `notified_reminder`). Couple-to-couple transfers (`PY <-> Kigo`) are automatically distinguished from self-transfers and recorded idempotently into `settlements`.
 - **Reminders**: Fubon web-captcha bill notice (`rs@cf.taipeifubon.com.tw`), Cathay consolidated checking notice, CTBC mortgage rate notices -> `notified_reminder`.
 
 ### Channel 2: `local_folder`

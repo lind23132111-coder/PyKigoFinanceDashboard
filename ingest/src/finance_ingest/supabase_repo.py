@@ -205,6 +205,41 @@ class SupabaseRepo:
         r.raise_for_status()
         return r.json()
 
+    def get_existing_settlements(self) -> list[dict[str, Any]]:
+        """Fetch existing settlements for couple-transfer deduplication."""
+        try:
+            return self._get_all(
+                "settlements",
+                {
+                    "select": "id,settlement_date,amount,payer,payee,project_label,goal_id,notes,source_fingerprint",
+                    "order": "settlement_date.asc",
+                },
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 400:
+                # Backwards-compatible fallback before source_fingerprint migration is applied
+                return self._get_all(
+                    "settlements",
+                    {
+                        "select": "id,settlement_date,amount,payer,payee,project_label,goal_id,notes",
+                        "order": "settlement_date.asc",
+                    },
+                )
+            raise
+
+    def upsert_couple_settlement(self, payload: dict[str, Any]) -> bool:
+        """Idempotently insert a couple-to-couple transfer into settlements. Returns True if newly inserted."""
+        headers = {**self._headers, "Prefer": "resolution=ignore-duplicates,return=representation"}
+        r = self._client.post(
+            f"{self.base_url}/settlements",
+            params={"on_conflict": "source_fingerprint"},
+            headers=headers,
+            json=payload,
+        )
+        r.raise_for_status()
+        inserted_rows = r.json()
+        return isinstance(inserted_rows, list) and len(inserted_rows) > 0
+
     def get_source_by_id(self, source_id: str) -> dict[str, Any] | None:
         r = self._client.get(
             f"{self.base_url}/ingestion_sources",

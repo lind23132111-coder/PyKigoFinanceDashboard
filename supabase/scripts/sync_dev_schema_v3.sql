@@ -317,6 +317,12 @@ $$;
 
 GRANT EXECUTE ON FUNCTION dev.get_split_settlement_breakdown(TEXT, UUID, DATE) TO anon, authenticated, service_role;
 
+ALTER TABLE dev.settlements
+    ADD COLUMN IF NOT EXISTS source_fingerprint TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dev_settlements_source_fingerprint
+    ON dev.settlements (source_fingerprint);
+
 CREATE OR REPLACE FUNCTION dev.ingest_source_batch(
     p_source JSONB,
     p_inserts JSONB,

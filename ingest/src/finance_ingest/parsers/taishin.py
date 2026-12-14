@@ -379,3 +379,128 @@ def parse_taishin_bank_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> 
         bank="台新銀行",
         default_label="台新台幣活存餘額",
     )
+
+
+_RICHART_INTERBANK_RE = re.compile(r"(\d{3})-(\d{8,20})")
+_RICHART_INTERNAL_ACCT_RE = re.compile(r"(?<!\d)(00\d{12,16})(?!\d)")
+_RICHART_SUBACCOUNT_RE = re.compile(r"(存入子帳戶|子帳戶提領|子帳戶轉)")
+
+
+def _open_xls_workbook(xls_bytes: bytes):
+    import xlrd
+
+    return xlrd.open_workbook(file_contents=xls_bytes)
+
+
+def _parse_richart_amount(raw: object) -> Decimal | None:
+    s = str(raw or "").strip()
+    if not s or s == "-":
+        return None
+    cleaned = re.sub(r"NT\$|TWD|,|\s+", "", s, flags=re.IGNORECASE)
+    if not cleaned:
+        return None
+    return parse_decimal_amount(cleaned)
+
+
+def parse_richart_xls_bytes(xls_bytes: bytes, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
+    """Parse decrypted Taishin Richart 帳務明細 .xls workbook ('帳戶明細' sheet) with balance checksum."""
+    wb = _open_xls_workbook(xls_bytes)
+    sheet = next((sh for sh in wb.sheets() if "帳戶明細" in sh.name), None)
+    if sheet is None or sheet.nrows < 2:
+        return StatementResult(parser_id="taishin_richart_xls", owner=owner, statement_period=None, transactions=[])
+
+    # Identify column indices from header row
+    headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
+    col_map = {h: idx for idx, h in enumerate(headers)}
+    idx_date = col_map.get("入帳日期", 0)
+    idx_bal = col_map.get("帳戶餘額", 1)
+    idx_amt = col_map.get("金額", 2)
+    idx_summary = col_map.get("摘要", 3)
+    idx_remark = col_map.get("備註", 5)
+    idx_memo = col_map.get("備忘錄", 6)
+
+    parsed_rows: list[tuple[str, Decimal, Decimal, str, str, str]] = []
+    for r in range(1, sheet.nrows):
+        raw_date = str(sheet.cell_value(r, idx_date) if idx_date < sheet.ncols else "").strip()
+        if not raw_date:
+            continue
+        try:
+            iso_date = parse_roc_or_ad_date(raw_date)
+        except ValueError:
+            continue
+        bal = _parse_richart_amount(sheet.cell_value(r, idx_bal) if idx_bal < sheet.ncols else "")
+        amt = _parse_richart_amount(sheet.cell_value(r, idx_amt) if idx_amt < sheet.ncols else "")
+        if bal is None or amt is None:
+            continue
+        summary = str(sheet.cell_value(r, idx_summary) if idx_summary < sheet.ncols else "").strip()
+        remark = str(sheet.cell_value(r, idx_remark) if idx_remark < sheet.ncols else "").strip()
+        memo = str(sheet.cell_value(r, idx_memo) if idx_memo < sheet.ncols else "").strip()
+        parsed_rows.append((iso_date, bal, amt, summary, remark, memo))
+
+    if not parsed_rows:
+        return StatementResult(parser_id="taishin_richart_xls", owner=owner, statement_period=None, transactions=[])
+
+    # Determine chronological direction (Richart exports newest-first; support ascending too)
+    if len(parsed_rows) >= 2 and parsed_rows[0][0] >= parsed_rows[-1][0]:
+        newest_bal = parsed_rows[0][1]
+        oldest_bal, oldest_amt = parsed_rows[-1][1], parsed_rows[-1][2]
+        period = parsed_rows[0][0][:7]
+    else:
+        newest_bal = parsed_rows[-1][1]
+        oldest_bal, oldest_amt = parsed_rows[0][1], parsed_rows[0][2]
+        period = parsed_rows[-1][0][:7]
+
+    opening_bal = oldest_bal - oldest_amt
+    net_delta = sum((row[2] for row in parsed_rows), Decimal("0"))
+    computed_close = opening_bal + net_delta
+    checksums = [make_checksum("台新Richart活存餘額", "TWD", newest_bal, computed_close)]
+
+    outflows: list[ParsedTransaction] = []
+    for iso_date, _bal, signed_amt, summary, remark, memo in parsed_rows:
+        if signed_amt >= 0:
+            continue
+        if _RICHART_SUBACCOUNT_RE.search(summary):
+            continue
+
+        out_amt = -signed_amt
+        is_cc_bill = "信用卡費" in summary or ("信用卡" in summary and "台新" in remark)
+
+        cp_acc: str | None = None
+        m_ib = _RICHART_INTERBANK_RE.search(remark)
+        if m_ib:
+            cp_acc = f"{m_ib.group(1)}:{m_ib.group(2)}"
+        elif "自行轉出" in summary:
+            m_int = _RICHART_INTERNAL_ACCT_RE.search(remark)
+            if m_int:
+                cp_acc = f"812:{m_int.group(1)}"
+
+        memo_clean = "" if memo in ("", "-") else memo
+        remark_clean = "" if remark in ("", "-") else re.sub(r"\s+", " ", remark).strip()
+        if memo_clean:
+            store_name = f"{memo_clean} ({remark_clean})" if remark_clean else memo_clean
+        elif remark_clean:
+            store_name = remark_clean if summary in ("跨行轉出", "自行轉出", "其他") else f"{summary} {remark_clean}"
+        else:
+            store_name = summary or "台新Richart支出"
+
+        outflows.append(
+            ParsedTransaction(
+                date=iso_date,
+                posting_date=None,
+                store_name=store_name[:120],
+                amount=out_amt,
+                currency="TWD",
+                source_type="bank_stmt",
+                bank="台新銀行",
+                counterparty_account=cp_acc,
+                raw_flags={"is_credit_card_payment": is_cc_bill},
+            )
+        )
+
+    return StatementResult(
+        parser_id="taishin_richart_xls",
+        owner=owner,
+        statement_period=period,
+        transactions=outflows,
+        checksums=checksums,
+    )

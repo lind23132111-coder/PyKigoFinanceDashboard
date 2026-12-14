@@ -23,37 +23,19 @@ def _extract_digits(raw: str | None) -> str:
     return re.sub(r"\D+", "", raw)
 
 
-def is_non_expense_transaction(tx: ParsedTransaction, accounts: AccountsConfig) -> tuple[bool, str | None]:
-    """Return (True, reason) if a bank transfer/statement debit is an internal transfer or non-expense."""
-    if tx.source_type not in ("bank_tx", "bank_stmt"):
-        return False, None
-
-    if tx.raw_flags.get("is_credit_card_payment") or CARD_PAYMENT_RE.search(tx.store_name):
-        return True, "credit_card_payment"
-
-    if SECURITIES_RE.search(tx.store_name):
-        return True, "securities_settlement"
-
-    # Collect all couple own-account patterns and masked names
-    all_masked_names: set[str] = set()
-    own_acct_patterns: list[tuple[str, str, str]] = []
-    for owner_cfg in accounts.owners.values():
-        for name in owner_cfg.masked_names:
-            if name.strip():
-                all_masked_names.add(name.strip())
-        for acc in owner_cfg.own_accounts:
-            if acc.role == "mortgage":
-                # Shared mortgage loan accounts represent real housing outflow, not internal self-transfers
-                continue
-            if acc.last4 and acc.last4 != "0000":
-                own_acct_patterns.append((acc.bank_code, acc.prefix, acc.last4))
-
+def _match_owner_target(
+    tx: ParsedTransaction,
+    accounts: AccountsConfig,
+) -> tuple[str | None, str | None]:
+    """Return (matched_owner, reason) if tx targets a known non-mortgage account or official holder name."""
     cp_name = (tx.counterparty_name or "").strip()
-    if cp_name and cp_name in all_masked_names:
-        return True, "own_holder_name_transfer"
+    if cp_name:
+        for owner_key, owner_cfg in accounts.owners.items():
+            for name in owner_cfg.masked_names:
+                if name.strip() and cp_name == name.strip():
+                    return owner_key, "holder_name_transfer"
 
     raw_cp = tx.counterparty_account or ""
-    # Split optional "<bank_code>:<account>" prefix cleanly
     cp_bank: str | None = None
     cp_acct_raw = raw_cp
     if ":" in raw_cp:
@@ -64,16 +46,92 @@ def is_non_expense_transaction(tx: ParsedTransaction, accounts: AccountsConfig) 
 
     cp_digits = _extract_digits(cp_acct_raw)
     if cp_digits:
-        for bank_code, prefix, suffix in own_acct_patterns:
-            bank_ok = (not bank_code) or (cp_bank == bank_code) or (cp_bank is None and cp_digits.startswith(bank_code))
-            if not bank_ok:
-                continue
-            if len(suffix) >= 4 and cp_digits.endswith(suffix):
-                return True, f"own_account_transfer:{bank_code}-{suffix}"
-            if prefix and len(suffix) >= 2 and cp_digits.startswith(prefix) and cp_digits.endswith(suffix):
-                return True, f"own_account_transfer:{bank_code}-{prefix}...{suffix}"
+        for owner_key, owner_cfg in accounts.owners.items():
+            for acc in owner_cfg.own_accounts:
+                if acc.role == "mortgage":
+                    # Shared mortgage loan accounts represent real housing outflow, not internal transfers
+                    continue
+                if not acc.last4 or acc.last4 == "0000":
+                    continue
+                bank_ok = (
+                    (not acc.bank_code)
+                    or (cp_bank == acc.bank_code)
+                    or (cp_bank is None and cp_digits.startswith(acc.bank_code))
+                )
+                if not bank_ok:
+                    continue
+                if len(acc.last4) >= 4 and cp_digits.endswith(acc.last4):
+                    return owner_key, f"account_transfer:{acc.bank_code}-{acc.last4}"
+                if acc.prefix and len(acc.last4) >= 2:
+                    norm_digits = cp_digits.lstrip("0")
+                    norm_prefix = acc.prefix.lstrip("0")
+                    if norm_prefix and (cp_digits.startswith(acc.prefix) or norm_digits.startswith(norm_prefix)) and cp_digits.endswith(acc.last4):
+                        return owner_key, f"account_transfer:{acc.bank_code}-{acc.prefix}...{acc.last4}"
 
+    return None, None
+
+
+def classify_transfer(
+    tx: ParsedTransaction,
+    accounts: AccountsConfig,
+    *,
+    owner: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Classify a transaction as ('expense' | 'self_transfer' | 'couple_settlement', reason, partner_owner)."""
+    if tx.source_type not in ("bank_tx", "bank_stmt"):
+        return "expense", None, None
+
+    if tx.raw_flags.get("is_credit_card_payment"):
+        return "self_transfer", "credit_card_payment", None
+
+    if SECURITIES_RE.search(tx.store_name):
+        return "self_transfer", "securities_settlement", None
+
+    # Check exact partner / self account match BEFORE memo-based CARD_PAYMENT_RE
+    # so couple transfers with memos like "大戶卡費" route to couple_settlement rather than self card-pay.
+    matched_owner, match_reason = _match_owner_target(tx, accounts)
+    if matched_owner is not None:
+        if owner and matched_owner != owner:
+            return "couple_settlement", f"couple_{match_reason}", matched_owner
+        return "self_transfer", f"own_{match_reason}", None
+
+    if CARD_PAYMENT_RE.search(tx.store_name):
+        return "self_transfer", "credit_card_payment", None
+
+    return "expense", None, None
+
+
+def is_non_expense_transaction(tx: ParsedTransaction, accounts: AccountsConfig) -> tuple[bool, str | None]:
+    """Return (True, reason) if a bank transfer/statement debit is an internal transfer or non-expense."""
+    disposition, reason, _ = classify_transfer(tx, accounts, owner=None)
+    if disposition != "expense":
+        return True, reason
     return False, None
+
+
+def partition_transactions(
+    transactions: list[ParsedTransaction],
+    accounts: AccountsConfig,
+    *,
+    owner: str,
+) -> tuple[
+    list[ParsedTransaction],
+    list[tuple[ParsedTransaction, str]],
+    list[tuple[ParsedTransaction, str, str]],
+]:
+    """Partition transactions into (real_expenses, self_skips, couple_settlements)."""
+    kept: list[ParsedTransaction] = []
+    self_skips: list[tuple[ParsedTransaction, str]] = []
+    couple_settlements: list[tuple[ParsedTransaction, str, str]] = []
+    for tx in transactions:
+        disp, reason, partner = classify_transfer(tx, accounts, owner=owner)
+        if disp == "couple_settlement" and partner and reason:
+            couple_settlements.append((tx, reason, partner))
+        elif disp == "self_transfer" and reason:
+            self_skips.append((tx, reason))
+        else:
+            kept.append(tx)
+    return kept, self_skips, couple_settlements
 
 
 def filter_non_expenses(
