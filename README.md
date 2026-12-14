@@ -66,7 +66,9 @@ NEXT_PUBLIC_DEMO_MODE=true
 | `SUPABASE_SERVICE_ROLE_KEY` | ✅ 填入（僅 Server Action 讀取管線異常摘要） | ❌ 不需要 |
 | `GEMINI_API_KEY` | ✅ 填入 | ❌ 不需要 |
 
-兩個 Project 共用同一份程式碼，GitHub Push 一次即同步完成兩端部署。注意 Demo 版會自動跳過密碼驗證頁面，方便公開分享。### 🔐 環境配置 (Environment Configuration)
+兩個 Project 共用同一份程式碼，GitHub Push 一次即同步完成兩端部署。注意 Demo 版會自動跳過密碼驗證頁面，方便公開分享。
+
+### 🔐 環境配置 (Environment Configuration)
 
 本專案採用 **Schema Sandbox** 機制實現本機開發與生產環境的分離，共用同一個 Supabase 專案但保證資料庫完全隔離：
 
@@ -120,12 +122,12 @@ node market_updater.mjs
 
 ## 🤖 自動化記帳管線 (`ingest/`)
 
-本機優先（Local-First）、零憑證上雲的雙人自動化記帳管線，整合 Gmail 唯讀（`gws`）、iCloud 本機資料夾 PDF（`local_folder`）與週期規則（`recurring`），經雙向對帳與原子 RPC（`ingest_source_batch`）寫入待確認清單（`is_reviewed = false`）。
+本機優先（Local-First）、零憑證上雲的雙人自動化記帳管線，整合 Gmail 唯讀（`gws`）、iCloud 本機資料夾 PDF（`local_folder`）與週期規則（`recurring`），經雙向對帳、V5 保守自動確認規則（Conservative Auto-Lock）與原子 RPC（`ingest_source_batch`）入帳；預設切帳日為 `2026-04-01`（AA 分帳與自動記帳均自 4 月起算，3 月底前維持手動已結清歷史）。
 
 ### 核心安全邊界
 - **唯讀最小權限**：`gws` 雙帳號僅使用 `gmail.readonly`，不執行任何 Google Drive 寫入／搬移。
 - **記憶體內解密**：PDF 密碼與 API 金鑰存於 macOS Keychain（`com.kigochen.finance-ingest`），透過 Python `keyring` 讀取並在記憶體內解密，絕不落盤明碼或寫入 Git（`ingest/config/accounts.yaml` 已列入 `.gitignore`）。
-- **零原文送 LLM**：原始銀行 PDF、CSV、未知格式本機 PDF、完整帳號與身分證字號**絕不送往 Gemini**；所有自動寫入均保持 `is_reviewed = false` 待人工於 `/expenses` 確認。
+- **零原文送 LLM 與保守自動鎖定**：原始銀行 PDF、CSV、未知格式本機 PDF、完整帳號與身分證字號**絕不送往 Gemini**；所有 Gemini 預測、刷退負項、疑似重複、模糊銀行扣款與高於 `NT$3,000` 之消費（水電居住／已確認固定週期除外）一律維持 `is_reviewed = false` 待人工於 `/expenses` 確認。
 - **RLS 保護**：`ingestion_sources` 與 `expense_source_links` 僅允許 `service_role` 存取；前端僅透過去識別化 Server Action 顯示管線異常提醒。
 
 ### 快速指令
@@ -136,6 +138,8 @@ cd ingest
 .venv/bin/finance-ingest setup-keychain --owner system|kigo|py
 .venv/bin/finance-ingest run --schema dev --owner all --dry-run
 .venv/bin/finance-ingest run --schema public --owner all --channel all
+.venv/bin/finance-ingest detect-recurring --schema public --owner all
+.venv/bin/finance-ingest apply-rules --schema public --seed --learn
 .venv/bin/finance-ingest status --schema public [--json]
 
 # macOS launchd 排程安裝（預設僅渲染驗證，需顯式加 --load 才會載入 launchctl）
@@ -143,14 +147,12 @@ cd ingest
 ./launchd/status.sh public
 ```
 
-## 📁 專案目錄說明
+## 📁 專案目錄與架構文件（EGM）
 
-- `src/app/actions/`: 模組化的 Server Actions（`dashboard.ts`, `expenses.ts`, `ai.ts`, `goals.ts`, `wizard.ts`）
-- `src/components/dashboard/`: Dashboard 專用的 UI 元件
-- `src/types/`: 全域共享的 TypeScript 介面定義
-- `supabase/`: 資料庫 Schema、V3 Migration 與 SQL 初始化腳本
-- `ingest/`: 本機自動化記帳管線（Python CLI、解析器、對帳引擎、`launchd` 腳本與測試）
-- `scripts/legacy/`: 舊版的測試與資料導入腳本
+- [docs/README.md](docs/README.md): 架構設計規格書（`docs/designs/`）、2026 獨立稽核紀錄與 EGM 漂移報告（`docs/audits/`）
+- [src/README.md](src/README.md): Next.js 16 App Router、Server Actions、`/expenses` 三分頁 UI、AA `2026-04-01` 切帳與單元測試
+- [supabase/README.md](supabase/README.md): 資料庫 Migration 總表（V1–V5.3）、RPC 清單、RLS 安全邊界與 `dev`/`public` 同步
+- [ingest/README.md](ingest/README.md): 本機自動化記帳管線（Python CLI、解析器、對帳引擎、`launchd` 腳本與 `pytest` 測試）
 
 ---
 Created by **pykao**.

@@ -10,7 +10,8 @@ Local-first automated bookkeeping ingestion CLI for **PyKigoFinanceDashboard**. 
 - **In-Memory PDF Decryption**: PDF passwords and API secrets live in macOS Keychain (service `com.kigochen.finance-ingest`) accessed via Python `keyring` (`Security.framework`). Passwords are never passed as CLI arguments, committed to Git, or written to disk; PDFs are decrypted strictly in memory (`io.BytesIO`).
 - **Zero Raw Content to LLM**: Raw bank PDFs, raw CSVs, unknown-format local PDFs, full account numbers, and national IDs are **never** sent to Gemini LLM. Only minimal de-identified fields (`tx_id`, `date`, `store_name`, `amount`, `currency`, `paid_by`, `source_hint`, `items`) are transmitted when `--with-llm` / normal mode is active.
 - **Explicit Exclusions**: Telecom/water/electricity e-bills (`cht.com.tw`, `taipower.com.tw`, `water.gov.tw`), securities statements, and single-platform invoices (`noreply@uberegui.com`) are excluded (`skipped_excluded`).
-- **Human Review Gate**: All automated rows are inserted with `is_reviewed = false` for confirmation in `/expenses`.
+- **Conservative Auto-Lock & Human Review Gate**: AI/Gemini predictions, refunds (`<= 0`), duplicates, opaque bank debits, and charges above `NT$3,000` (except cap-exempt utilities/housing or confirmed recurring bills within `1.5x`) always land with `is_reviewed = false` for human confirmation in `/expenses`. Only deterministic rule matches passing all V5 conservative guards may auto-lock (`is_reviewed = true`).
+- **Automation Cutover (`2026-04-01`)**: Transactions earlier than `--cutover-date` (default `2026-04-01`, matching the couple's manual Q1 2026 settlement boundary) are automatically skipped (`skipped_excluded`) unless overridden.
 
 ---
 
@@ -30,7 +31,7 @@ python3 -m venv .venv
    ```bash
    cp config/accounts.example.yaml config/accounts.yaml
    ```
-   Fill in `own_accounts` (`bank_code`, `last4`, optional `prefix`), `masked_names`, `gws_config_dir`, and `local_inbox_dir` for each owner (`Kigo`, `PY`). Never commit `config/accounts.yaml`.
+   Fill in `own_accounts` (`bank_code`, `last4`, optional `prefix`, optional `role: "mortgage"` for shared mortgage accounts that represent real housing outflows rather than internal transfers), `masked_names`, `gws_config_dir`, and `local_inbox_dir` for each owner (`Kigo`, `PY`). Never commit `config/accounts.yaml`.
 2. Review `config/rules.yaml`:
    - `store_aliases`, `multi_category_merchants`, `classification_rules`
    - `recurring_rules`: `ctbc_mortgage` ships disabled (`enabled: false`, `amount: 0`) until actual mortgage parameters are filled in.
@@ -93,6 +94,12 @@ Keychain keys under service `com.kigochen.finance-ingest`:
 
 # Inspect health.json, 30-day counts, per-(channel, owner) watermarks, sanitized anomalies, pending PDFs
 .venv/bin/finance-ingest status --schema public [--json]
+
+# Detect fixed/recurring bills (monthly/bimonthly/quarterly/annual + cross-owner housing transfers)
+.venv/bin/finance-ingest detect-recurring --schema public --owner all [--scan-gmail-months 12] [--dry-run]
+
+# Seed/learn deterministic classification rules & conservatively auto-lock qualifying unreviewed expenses
+.venv/bin/finance-ingest apply-rules --schema public --seed --learn [--dry-run]
 ```
 
 ### Exit Codes & `health.json`
