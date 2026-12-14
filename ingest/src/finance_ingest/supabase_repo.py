@@ -157,6 +157,17 @@ class SupabaseRepo:
             for r in rows
         ]
 
+    def get_known_einvoice_ids(self) -> set[str]:
+        """Return all non-null einvoice_id values in expenses (including dismissed rows) to prevent unique conflicts."""
+        rows = self._get_all(
+            "expenses",
+            {
+                "select": "einvoice_id",
+                "einvoice_id": "not.is.null",
+            },
+        )
+        return {str(r["einvoice_id"]) for r in rows if r.get("einvoice_id")}
+
     def get_categories(self) -> list[dict[str, Any]]:
         return self._get_all("expense_categories", {"select": "id,name"})
 

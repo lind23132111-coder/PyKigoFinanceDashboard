@@ -83,6 +83,7 @@ INGEST_ROOT = REPO_ROOT / "ingest"
 DEFAULT_ACCOUNTS_PATH = INGEST_ROOT / "config" / "accounts.yaml"
 FALLBACK_ACCOUNTS_PATH = INGEST_ROOT / "config" / "accounts.example.yaml"
 DEFAULT_RULES_PATH = INGEST_ROOT / "config" / "rules.yaml"
+DEFAULT_CUTOVER_DATE = "2026-04-01"
 
 GMAIL_KEYWORDS = (
     "電子帳單 OR 對帳單 OR 月結單 OR 信用卡帳單 OR 消費通知 OR 刷卡通知 OR 轉帳通知 "
@@ -378,6 +379,7 @@ def _ingest_parsed_result(
     skipped_transfer_refs: dict[tuple[str, str, int], int] | None = None,
     db_rules: list[dict[str, Any]] | None = None,
     confirmed_recurring: list[dict[str, Any]] | None = None,
+    cutover_date: str | None = DEFAULT_CUTOVER_DATE,
 ) -> tuple[str, bool, bool, list[ExistingExpense]]:
     """Run checksum -> transfer filter -> reconcile -> classify -> DB atomic RPC for one parsed source."""
     parser_id = parsed.parser_id
@@ -400,6 +402,17 @@ def _ingest_parsed_result(
         return "checksum_mismatch", True, False, existing
 
     kept, skipped = filter_non_expenses(parsed.transactions, accounts)
+
+    # Enforce automation cutover date (default 2026-04-01; pre-cutover ledger was manually reconciled)
+    cutover_skipped: list[ParsedTransaction] = []
+    if cutover_date:
+        post_cutover: list[ParsedTransaction] = []
+        for tx in kept:
+            if tx.date < cutover_date:
+                cutover_skipped.append(tx)
+            else:
+                post_cutover.append(tx)
+        kept = post_cutover
 
     # For SC /Type3 PDF (which lacks CJK counterparty text), suppress rows already filtered via sc_transfer_tx
     if parser_id == "sc_bank_stmt" and skipped_transfer_refs:
@@ -433,12 +446,13 @@ def _ingest_parsed_result(
 
     checksum_payload = [c.to_dict() for c in parsed.checksums] + skipped_ref_entries
 
-    if not kept and skipped:
+    if not kept and (skipped or cutover_skipped):
+        status_skip = "skipped_transfer" if skipped else "skipped_excluded"
         if not dry_run:
             repo.ingest_source_batch(
                 {
                     **src_base,
-                    "status": "skipped_transfer",
+                    "status": status_skip,
                     "parsed_count": len(parsed.transactions),
                     "checksum_ok": parsed.checksum_ok,
                     "checksum_details": checksum_payload,
@@ -446,7 +460,15 @@ def _ingest_parsed_result(
                 [],
                 [],
             )
-        return "skipped_transfer", False, False, existing
+        return status_skip, False, False, existing
+
+    known_einvoice_ids = (
+        repo.get_known_einvoice_ids()
+        if parser_id == "mof_einvoice" and hasattr(repo, "get_known_einvoice_ids")
+        else None
+    )
+    if not isinstance(known_einvoice_ids, set):
+        known_einvoice_ids = None
 
     plan = reconcile_source(
         parser_id=parser_id,
@@ -455,6 +477,7 @@ def _ingest_parsed_result(
         transactions=kept,
         existing_expenses=existing,
         rules=rules,
+        known_einvoice_ids=known_einvoice_ids,
     )
     if db_rules is None:
         db_rules = repo.get_classification_rules() if hasattr(repo, "get_classification_rules") else []
@@ -706,6 +729,7 @@ def _run_gmail_for_owner(
                 allow_checksum_mismatch=args.allow_checksum_mismatch,
                 health=health,
                 skipped_transfer_refs=skipped_transfer_refs,
+                cutover_date=getattr(args, "cutover_date", DEFAULT_CUTOVER_DATE) or None,
             )
             if partial:
                 had_partial_failure = True
@@ -846,6 +870,7 @@ def _run_local_folder_for_owner(
                 dry_run=args.dry_run,
                 allow_checksum_mismatch=args.allow_checksum_mismatch,
                 health=health,
+                cutover_date=getattr(args, "cutover_date", DEFAULT_CUTOVER_DATE) or None,
             )
             if partial:
                 had_partial_failure = True
@@ -993,6 +1018,7 @@ def _run_recurring_for_owner(
                 dry_run=args.dry_run,
                 allow_checksum_mismatch=args.allow_checksum_mismatch,
                 health=health,
+                cutover_date=getattr(args, "cutover_date", DEFAULT_CUTOVER_DATE) or None,
             )
             if partial:
                 had_partial_failure = True
@@ -1530,6 +1556,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--channel", choices=["all", "gmail", "local_folder", "recurring"], default="all")
     p_run.add_argument("--since", type=str, default=None, help="ISO YYYY-MM-DD override")
     p_run.add_argument("--until", type=str, default=None, help="Optional ISO YYYY-MM-DD exclusive upper bound for historical backfill")
+    p_run.add_argument("--cutover-date", type=str, default=DEFAULT_CUTOVER_DATE, help="Skip transactions earlier than ISO YYYY-MM-DD (default 2026-04-01; pass empty string to disable)")
     p_run.add_argument("--max-results", type=int, default=0, help="Max Gmail messages to list per owner (0 = auto: 2000 with --since, else 200)")
     p_run.add_argument("--lookback-days", type=int, default=14)
     p_run.add_argument("--dry-run", action="store_true")

@@ -7,7 +7,8 @@ from finance_ingest.config import AccountsConfig
 from finance_ingest.parsers.base import ParsedTransaction
 
 CARD_PAYMENT_RE = re.compile(
-    r"(信用卡費|卡費|信用卡自動扣繳|繳納信用卡款|信用卡扣款|信用卡繳款|/CCP/)",
+    r"(信用卡費|卡費|信用卡自動扣繳|繳納信用卡款|信用卡扣款|信用卡繳款|/CCP/|"
+    r"(?:聯邦|台新|永豐|台北富邦|富邦|國泰世華?|滙豐|匯豐|渣打|星展|玉山|中信|中國信託)信用卡(?:\s|$|繳|扣|帳))",
     re.IGNORECASE,
 )
 SECURITIES_RE = re.compile(
@@ -41,6 +42,9 @@ def is_non_expense_transaction(tx: ParsedTransaction, accounts: AccountsConfig) 
             if name.strip():
                 all_masked_names.add(name.strip())
         for acc in owner_cfg.own_accounts:
+            if acc.role == "mortgage":
+                # Shared mortgage loan accounts represent real housing outflow, not internal self-transfers
+                continue
             if acc.last4 and acc.last4 != "0000":
                 own_acct_patterns.append((acc.bank_code, acc.prefix, acc.last4))
 

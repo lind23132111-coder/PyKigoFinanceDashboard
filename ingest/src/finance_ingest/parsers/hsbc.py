@@ -24,10 +24,10 @@ SKIP_HSBC_LINE_RE = re.compile(r"(前期未繳|上期應繳|本期已繳|自動�
 
 
 def _html_to_text(html: str) -> str:
-    # Preserve literal <TWD> / <NT$> / <泰銖 THB> pseudo-tags after 刷卡金額 before html.parser sees them
+    # Preserve literal <TWD> / <NT$> / <泰銖 THB> pseudo-tags after 刷卡金額 or 消費 before html.parser sees them
     safe_html = re.sub(
-        r"刷卡金額\s*<([^<>]{1,24})>",
-        lambda m: f"刷卡金額&lt;{m.group(1)}&gt;",
+        r"(刷卡金額|(?:網路)?消費)\s*<([^<>]{1,24})>",
+        lambda m: f"{m.group(1)}&lt;{m.group(2)}&gt;",
         html or "",
     )
     soup = BeautifulSoup(safe_html, "html.parser")
@@ -37,18 +37,21 @@ def _html_to_text(html: str) -> str:
 
 
 def parse_hsbc_cc_instant_html(html: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
-    """Parse HSBC instant credit card notification HTML (Format A installment & Format B instant/large)."""
+    """Parse HSBC instant credit card notification HTML (Format A installment & Format B instant/large/online)."""
     text = _html_to_text(html)
     m_last4 = re.search(r"末四碼\s*(\d{4})", text)
     last4 = m_last4.group(1) if m_last4 else None
 
     m_date = re.search(r"於\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2})", text)
 
-    # Format B: 刷卡金額<新臺幣 TWD>3,450元 / 刷卡金額<NT$>280元 / 刷卡金額<泰銖 THB>1,500元
+    # Format B:
+    #   - 刷卡金額<新臺幣 TWD>3,450元 / 刷卡金額<NT$>280元 / 刷卡金額<泰銖 THB>1,500元
+    #   - 有一筆KKday網路消費<新臺幣 TWD>5,588元(...)
     m_fmt_b_amt = re.search(
-        r"刷卡金額\s*<\s*([^<>]+?)\s*>\s*([\d,]+(?:\.\d+)?)\s*元?",
+        r"(?:刷卡金額|(?:網路)?消費)\s*<\s*([^<>]+?)\s*>\s*([\d,]+(?:\.\d+)?)\s*元?",
         text,
     )
+    hsbc_alert_kind = "realtime_auth"
     if m_fmt_b_amt:
         ccy_tag = m_fmt_b_amt.group(1).strip()
         is_twd = bool(re.search(r"(?:TWD|NT\$|新台幣|新臺幣)", ccy_tag, re.IGNORECASE))
@@ -64,10 +67,12 @@ def parse_hsbc_cc_instant_html(html: str, *, owner: Literal["Kigo", "PY"]) -> St
             text,
         )
         amt_raw = m_amt.group(1) if m_amt else None
+        if "分期" in text or "本次新增消費金額" in text:
+            hsbc_alert_kind = "installment_offer"
 
     # Format B (`有一筆<STORE>(?:網路)?消費`) first so trailing `實際商店名稱請以...` does not hijack Format A
     m_store = re.search(
-        r"有一筆\s*(.+?)\s*(?:網路)?消費(?:\s*[，,]|(?=\s*刷卡金額))",
+        r"有一筆\s*(.+?)\s*(?:網路)?消費(?:\s*[，,<]|(?=\s*刷卡金額))",
         text,
     )
     if not m_store:
@@ -95,6 +100,7 @@ def parse_hsbc_cc_instant_html(html: str, *, owner: Literal["Kigo", "PY"]) -> St
                         source_type="cc_instant",
                         bank="滙豐銀行",
                         account_or_card_last4=last4,
+                        raw_flags={"hsbc_alert_kind": hsbc_alert_kind},
                     )
                 )
         except ValueError:

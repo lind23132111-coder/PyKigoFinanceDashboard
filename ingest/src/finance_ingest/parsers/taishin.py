@@ -25,6 +25,9 @@ DATELESS_FEE_RE = re.compile(
 )
 INSTALLMENT_RE = re.compile(r"第\s*(\d+\s*/\s*\d+)\s*期")
 CARD_LAST4_RE = re.compile(r"\(卡號末四碼[:：]\s*(\d{4})\)")
+TAISHIN_NEW_REMARK_RE = re.compile(
+    r"^(?:ATM\s+|數位跨行|數位轉帳|跨行轉帳|網銀轉帳|行動銀行|無摺|自轉|跨轉)"
+)
 
 
 def _extract_taishin_period(text: str) -> str | None:
@@ -273,6 +276,7 @@ def _parse_taishin_real_bank_table(text: str, *, owner: Literal["Kigo", "PY"], p
     rows_by_acct: dict[str, list[tuple[str, str, Decimal, Decimal, int, str]]] = {}
     pending_memo = ""
     last_acct: str | None = None
+    prev_row_got_tail = False
 
     for idx in range(start_idx + 1, len(lines)):
         ln = lines[idx]
@@ -293,13 +297,17 @@ def _parse_taishin_real_bank_table(text: str, *, owner: Literal["Kigo", "PY"], p
             pending_memo = ""
             rows_by_acct.setdefault(last4, []).append((tx_date, abstract, amt, bal, amt_pos, memo))
             last_acct = last4
+            prev_row_got_tail = False
         else:
             leading_ws = len(ln) - len(ln.lstrip(" "))
             if leading_ws >= max(bal_col, 40):
-                if last_acct and rows_by_acct.get(last_acct) and not stripped.startswith("ATM "):
-                    # Trailing continuation line of previous memo
+                is_new_row_prefix = bool(TAISHIN_NEW_REMARK_RE.match(stripped))
+                if last_acct and rows_by_acct.get(last_acct) and not is_new_row_prefix and not prev_row_got_tail:
+                    # Single trailing continuation line belonging to the previous row's wrapped remark
                     d, ab, am, ba, pos, me = rows_by_acct[last_acct][-1]
-                    rows_by_acct[last_acct][-1] = (d, ab, am, ba, pos, (me + stripped).strip())
+                    sep = " " if me else ""
+                    rows_by_acct[last_acct][-1] = (d, ab, am, ba, pos, f"{me}{sep}{stripped}".strip())
+                    prev_row_got_tail = True
                 else:
                     pending_memo = (pending_memo + " " + stripped).strip()
 
@@ -323,7 +331,7 @@ def _parse_taishin_real_bank_table(text: str, *, owner: Literal["Kigo", "PY"], p
             prev_bal = bal
             if is_out:
                 cp_acc: str | None = None
-                m_cp = re.search(r"ATM\s+(\d{3})-([0-9*●]+)", memo)
+                m_cp = re.search(r"(?:ATM\s+|數位跨行)(\d{3})-([0-9*●]+)", memo)
                 if m_cp:
                     cp_acc = f"{m_cp.group(1)}:{m_cp.group(2)}"
                 desc = f"{abstract} {memo}".strip() if memo else abstract

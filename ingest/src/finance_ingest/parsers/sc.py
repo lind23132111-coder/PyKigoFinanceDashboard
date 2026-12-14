@@ -19,9 +19,23 @@ from finance_ingest.parsers.base import (
 )
 
 
+SC_FAILED_TX_RE = re.compile(
+    r"(交易失敗|Your\s+transaction\s+has\s+NOT\s+been\s+made|餘額不足|insufficient\s+balance)",
+    re.IGNORECASE,
+)
+SC_SETUP_ONLY_RE = re.compile(r"(預約成功|預約設定|預約轉帳設定|預約取消|取消預約)")
+SC_EXECUTED_OK_RE = re.compile(r"(交易成功|successfully\s+completed)", re.IGNORECASE)
+
+
 def parse_sc_transfer_tx_html(html: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
     """Parse Standard Chartered online banking TWD transfer HTML notification."""
     soup = BeautifulSoup(html, "html.parser")
+    full_text = re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+    if SC_FAILED_TX_RE.search(full_text):
+        return StatementResult(parser_id="sc_transfer_tx", owner=owner, statement_period=None, transactions=[])
+    if SC_SETUP_ONLY_RE.search(full_text) and not SC_EXECUTED_OK_RE.search(full_text):
+        return StatementResult(parser_id="sc_transfer_tx", owner=owner, statement_period=None, transactions=[])
+
     kv: dict[str, str] = {}
     for tr in soup.find_all("tr"):
         tds = tr.find_all("td")

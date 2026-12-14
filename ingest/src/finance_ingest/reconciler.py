@@ -81,9 +81,46 @@ TW_TRAILING_NOISE_RE = re.compile(
 )
 NON_MERGEABLE_FEE_RE = re.compile(r"(國外交易服務費|國外交易手續費|循環利息|違約金|回饋|利息)")
 GENERIC_PLACEHOLDER_RE = re.compile(
-    r"^(?:滙豐刷卡消費|匯豐刷卡消費|渣打活存支出|渣打網銀轉帳|line\s*pay|藍新|街口支付|全支付|綠界|ecpay)[\s\-－＊*]*$",
+    r"^(?:滙豐刷卡消費|匯豐刷卡消費|渣打活存支出|渣打網銀轉帳|網路|網路刷卡|line\s*pay|藍新|街口支付|全支付|綠界|ecpay)[\s\-－＊*]*$",
     re.IGNORECASE,
 )
+INSTALLMENT_SLASH_RE = re.compile(r"第?\s*(\d+)\s*/\s*(\d+)\s*期")
+INSTALLMENT_DASH_RE = re.compile(r"(\d+)\s*[-－]\s*(\d+)\s*期")
+UBER_EATS_CC_RE = re.compile(r"(?:優步|優食|uber\s*\*?\s*eats)", re.IGNORECASE)
+UBER_TAXI_EXCLUDE_RE = re.compile(r"(?:trip|車隊|衛星車|taxi|皇冠|飛狗|中天|永保)", re.IGNORECASE)
+UBER_EATS_FEE_INV_RE = re.compile(r"優食台灣")
+
+
+def _has_cjk(text: str | None) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def _extract_installment(store_name: str, explicit: Any = None) -> str | None:
+    if isinstance(explicit, str) and explicit.strip():
+        s = explicit.strip()
+        m_norm = re.match(r"^0*(\d+)\s*/\s*0*(\d+)$", s)
+        if m_norm:
+            return f"{int(m_norm.group(1))}/{int(m_norm.group(2))}"
+        return s
+    m_sl = INSTALLMENT_SLASH_RE.search(store_name or "")
+    if m_sl:
+        return f"{int(m_sl.group(1))}/{int(m_sl.group(2))}"
+    m_da = INSTALLMENT_DASH_RE.search(store_name or "")
+    if m_da:
+        # SinoPac format "6- 4 期" => total=6, current=4 => normalize to "4/6"
+        return f"{int(m_da.group(2))}/{int(m_da.group(1))}"
+    return None
+
+
+def _is_uber_eats_cc_charge(store_name: str | None) -> bool:
+    s = (store_name or "").strip()
+    if not s:
+        return False
+    return bool(UBER_EATS_CC_RE.search(s)) and not bool(UBER_TAXI_EXCLUDE_RE.search(s))
+
+
+def _is_uber_eats_fee_invoice(store_name: str | None) -> bool:
+    return bool(UBER_EATS_FEE_INV_RE.search(store_name or ""))
 
 
 def _is_generic_store_name(name: str | None) -> bool:
@@ -196,6 +233,8 @@ def _base_metadata(tx: ParsedTransaction, parser_id: str, period_or_ext: str) ->
         meta["fx_original"] = tx.fx_original
     if tx.raw_flags.get("is_installment"):
         meta["installment"] = tx.raw_flags["is_installment"]
+    if tx.raw_flags.get("hsbc_alert_kind"):
+        meta["hsbc_alert_kind"] = tx.raw_flags["hsbc_alert_kind"]
     return {k: v for k, v in meta.items() if v is not None}
 
 
@@ -242,16 +281,141 @@ def _find_weak_duplicate(
     consumed_ids: set[str],
     *,
     max_days: int = 2,
+    aliases: dict[str, str] | None = None,
+    period_or_ext: str = "",
 ) -> ExistingExpense | None:
-    """Defense 4: same sign & exact amount within <=2 days even when merchant name doesn't match."""
+    """Defense 4: conservative fallback catching cross-channel duplicates while guarding installments, fees, and distinct merchants."""
+    if NON_MERGEABLE_FEE_RE.search(tx.store_name):
+        return None
+    tx_inst = _extract_installment(tx.store_name, tx.raw_flags.get("is_installment"))
+    tx_period = period_or_ext if len(period_or_ext) == 7 else None
+    tx_generic = _is_generic_store_name(tx.store_name)
+    alias_map = aliases or {}
+
     for cand in candidates:
         if cand.id in consumed_ids:
             continue
         if not _same_sign(tx.amount, cand.amount):
             continue
-        if abs(tx.amount - cand.amount) <= Decimal("1") and _date_diff_days(tx.date, cand.date) <= max_days:
-            return cand
+        if NON_MERGEABLE_FEE_RE.search(cand.store_name):
+            continue
+
+        # Never collide distinct installments (e.g., 01/12 vs 02/12 or 6-1期 vs 6-2期)
+        cand_inst = _extract_installment(cand.store_name, cand.metadata.get("installment"))
+        if (tx_inst or cand_inst) and tx_inst != cand_inst:
+            continue
+
+        dd = _date_diff_days(tx.date, cand.date)
+        if dd > max_days:
+            continue
+        amt_diff = abs(tx.amount - cand.amount)
+        if amt_diff > Decimal("1"):
+            continue
+
+        cand_src = cand.metadata.get("source_type")
+        cand_period = cand.metadata.get("statement_period")
+
+        # Authoritative monthly statement rows across different billing periods or different dates are distinct real charges
+        if tx.source_type in ("cc_stmt", "bank_stmt") and cand_src == tx.source_type:
+            if tx_period and cand_period and tx_period != cand_period:
+                continue
+            if dd >= 1:
+                continue
+
+        # Guard unrelated concrete merchants (e.g., two different food shops or two different charities on same day)
+        cand_generic = _is_generic_store_name(cand.store_name)
+        if not tx_generic and not cand_generic:
+            sim = _store_similarity(tx.store_name, cand.store_name, alias_map)
+            if sim < 35.0:
+                if cand_src == tx.source_type:
+                    continue
+                if amt_diff > Decimal("0") or dd > 0:
+                    continue
+
+        return cand
     return None
+
+
+def _prematch_uber_eats_einvoices(
+    transactions: list[ParsedTransaction],
+    same_owner: list[ExistingExpense],
+) -> dict[int, ExistingExpense]:
+    """3-way Uber Eats dedup: map (restaurant + 優食台灣 fee) or solo fee invoices onto existing Uber Eats CC charges."""
+    uber_cc_pool = [
+        e
+        for e in same_owner
+        if e.reconciliation_status in ("provisional", "statement_only", "reconciled")
+        and _is_uber_eats_cc_charge(e.store_name)
+        and e.amount > 0
+    ]
+    if not uber_cc_pool:
+        return {}
+
+    matched: dict[int, ExistingExpense] = {}
+    paired_cc_ids: set[str] = set()
+
+    fee_indices = [
+        idx
+        for idx, tx in enumerate(transactions)
+        if tx.source_type == "mof_einvoice"
+        and not tx.raw_flags.get("is_voided")
+        and Decimal("0") < tx.amount <= Decimal("120")
+        and _is_uber_eats_fee_invoice(tx.store_name)
+    ]
+    non_fee_indices = [
+        idx
+        for idx, tx in enumerate(transactions)
+        if tx.source_type == "mof_einvoice"
+        and not tx.raw_flags.get("is_voided")
+        and tx.amount > 0
+        and idx not in fee_indices
+    ]
+
+    # Pass 1: exact 3-way split sum (restaurant + platform fee == Uber CC total within +-1 TWD, dd <= 1)
+    for fi in fee_indices:
+        fee_tx = transactions[fi]
+        best_pair: tuple[tuple[int, Decimal], int, ExistingExpense] | None = None
+        for cc in uber_cc_pool:
+            if cc.id in paired_cc_ids:
+                continue
+            dd_fee = _date_diff_days(fee_tx.date, cc.date)
+            if dd_fee > 1:
+                continue
+            for ri in non_fee_indices:
+                if ri in matched:
+                    continue
+                rest_tx = transactions[ri]
+                dd_rest = _date_diff_days(rest_tx.date, cc.date)
+                if dd_rest > 1:
+                    continue
+                diff = abs((rest_tx.amount + fee_tx.amount) - cc.amount)
+                if diff <= Decimal("1"):
+                    score = (dd_fee + dd_rest, diff)
+                    if best_pair is None or score < best_pair[0]:
+                        best_pair = (score, ri, cc)
+        if best_pair is not None:
+            _, ri, cc = best_pair
+            matched[fi] = cc
+            matched[ri] = cc
+            paired_cc_ids.add(cc.id)
+
+    # Pass 2: solo 優食台灣 platform fee invoice when an Uber Eats CC charge (> fee) exists within dd <= 1
+    for fi in fee_indices:
+        if fi in matched:
+            continue
+        fee_tx = transactions[fi]
+        best_solo: tuple[int, ExistingExpense] | None = None
+        for cc in uber_cc_pool:
+            if cc.amount <= fee_tx.amount:
+                continue
+            dd = _date_diff_days(fee_tx.date, cc.date)
+            if dd <= 1:
+                if best_solo is None or dd < best_solo[0]:
+                    best_solo = (dd, cc)
+        if best_solo is not None:
+            matched[fi] = best_solo[1]
+
+    return matched
 
 
 def reconcile_source(
@@ -262,12 +426,16 @@ def reconcile_source(
     transactions: list[ParsedTransaction],
     existing_expenses: list[ExistingExpense],
     rules: RulesConfig,
+    known_einvoice_ids: set[str] | None = None,
 ) -> ReconciliationPlan:
     """Compute atomic inserts + in-place reconciliations for one parsed source."""
     plan = ReconciliationPlan()
     consumed_ids: set[str] = set()
     seq_counter: dict[tuple[str, int, str], int] = defaultdict(int)
     aliases = rules.store_aliases
+    all_known_einvs: set[str] = set(known_einvoice_ids or set()) | {
+        e.einvoice_id for e in existing_expenses if e.einvoice_id
+    }
 
     same_owner = [e for e in existing_expenses if e.paid_by == owner]
     other_owner = [e for e in existing_expenses if e.paid_by != owner]
@@ -278,7 +446,13 @@ def reconcile_source(
             c = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
             incoming_same_day_counts[(tx.date, c)] += 1
 
-    for tx in transactions:
+    uber_prematched = (
+        _prematch_uber_eats_einvoices(transactions, same_owner)
+        if parser_id == "mof_einvoice" or any(t.source_type == "mof_einvoice" for t in transactions)
+        else {}
+    )
+
+    for tx_idx, tx in enumerate(transactions):
         if tx.amount == 0:
             continue
         amount_cents = int((tx.amount * Decimal("100")).quantize(Decimal("1")))
@@ -306,9 +480,10 @@ def reconcile_source(
                     })
             continue
 
-        # Case 1: Provisional instant alert / transfer checks if monthly statement already covered it
+        # Case 1: Provisional instant alert / transfer checks if monthly statement OR sibling instant alert already covered it
         if tx.source_type in ("cc_instant", "bank_tx"):
             covered_pool = [e for e in same_owner if e.reconciliation_status in ("reconciled", "statement_only")]
+            prov_pool = [e for e in same_owner if e.reconciliation_status == "provisional"]
             hit = _find_best_candidate(
                 tx, covered_pool, consumed_ids,
                 max_days=5 if tx.source_type == "cc_instant" else 2,
@@ -317,33 +492,113 @@ def reconcile_source(
                 require_bank=tx.bank,
                 aliases=aliases,
             )
-            if not hit and not _is_generic_store_name(tx.store_name):
-                # Secondary named alert (e.g. HSBC installment notice) or SC transfer memo arriving
-                # after a generic placeholder ("滙豐刷卡消費" / "渣打活存支出") upgrades in-place.
-                generic_pool = [
-                    e
-                    for e in same_owner
-                    if not e.is_reviewed
-                    and _is_generic_store_name(e.store_name)
-                    and e.reconciliation_status in ("provisional", "statement_only", "reconciled")
-                ]
+            # Check sibling provisional alert with same merchant (e.g., HSBC online alert + 好匯分 installment offer)
+            if not hit and tx.source_type == "cc_instant":
                 hit = _find_best_candidate(
-                    tx, generic_pool, consumed_ids,
+                    tx, prov_pool, consumed_ids,
                     max_days=2,
                     allow_fx=False,
-                    min_similarity=0.0,
+                    min_similarity=60.0,
                     require_bank=tx.bank,
                     aliases=aliases,
                 )
+            # Check generic <-> named upgrade or dedup in EITHER arrival order
+            if not hit:
+                if _is_generic_store_name(tx.store_name):
+                    # Generic alert arriving after an already-named provisional/statement row: reconcile without overwriting name
+                    same_bank_pool = [
+                        e
+                        for e in same_owner
+                        if e.reconciliation_status in ("provisional", "statement_only", "reconciled")
+                        and abs(tx.amount - e.amount) == Decimal("0")
+                    ]
+                    hit = _find_best_candidate(
+                        tx, same_bank_pool, consumed_ids,
+                        max_days=2,
+                        allow_fx=False,
+                        min_similarity=0.0,
+                        require_bank=tx.bank,
+                        aliases=aliases,
+                    )
+                else:
+                    generic_pool = [
+                        e
+                        for e in same_owner
+                        if not e.is_reviewed
+                        and _is_generic_store_name(e.store_name)
+                        and e.reconciliation_status in ("provisional", "statement_only", "reconciled")
+                    ]
+                    hit = _find_best_candidate(
+                        tx, generic_pool, consumed_ids,
+                        max_days=2,
+                        allow_fx=False,
+                        min_similarity=0.0,
+                        require_bank=tx.bank,
+                        aliases=aliases,
+                    )
+            # HSBC English realtime_auth <-> Chinese installment_offer same-day exact-amount dedup
+            hsbc_cjk_upgrade: str | None = None
+            if not hit and parser_id == "hsbc_cc_instant":
+                incoming_kind = tx.raw_flags.get("hsbc_alert_kind")
+                hsbc_pair_pool = [
+                    e
+                    for e in prov_pool
+                    if e.id not in consumed_ids
+                    and e.date == tx.date
+                    and abs(tx.amount - e.amount) <= Decimal("1")
+                    and (not e.metadata.get("bank") or e.metadata.get("bank") == tx.bank)
+                    and incoming_kind
+                    and e.metadata.get("hsbc_alert_kind")
+                    and e.metadata.get("hsbc_alert_kind") != incoming_kind
+                ]
+                if len(hsbc_pair_pool) == 1:
+                    target_pair = hsbc_pair_pool[0]
+                    hit = (target_pair, 0.0)
+                    if (
+                        incoming_kind == "installment_offer"
+                        and not target_pair.is_reviewed
+                        and _has_cjk(tx.store_name)
+                        and not _has_cjk(target_pair.store_name)
+                    ):
+                        hsbc_cjk_upgrade = tx.store_name
+
+            # Backfill support: cc_instant arriving AFTER mof_einvoice (invoice_only) reconciles in-place
+            if not hit and tx.source_type == "cc_instant":
+                inv_pool = [e for e in same_owner if e.reconciliation_status == "invoice_only"]
+                hit = _find_best_candidate(
+                    tx, inv_pool, consumed_ids,
+                    max_days=3,
+                    allow_fx=False,
+                    min_similarity=60.0,
+                    require_bank=None,
+                    aliases=aliases,
+                )
+                if not hit:
+                    same_day_inv = _find_same_day_unique_candidate(tx, inv_pool, consumed_ids, incoming_same_day_counts)
+                    if same_day_inv:
+                        hit = (same_day_inv, 0.0)
+
             if hit:
                 target, _ = hit
                 consumed_ids.add(target.id)
-                upgraded_name = _maybe_upgrade_store_name(target.store_name, tx.store_name)
-                new_status = (
-                    "reconciled"
-                    if tx.source_type == "bank_tx" and target.reconciliation_status == "statement_only"
-                    else target.reconciliation_status
-                )
+                upgraded_name = hsbc_cjk_upgrade or _maybe_upgrade_store_name(target.store_name, tx.store_name)
+                if tx.source_type == "bank_tx" and target.reconciliation_status == "statement_only":
+                    new_status = "reconciled"
+                elif tx.source_type == "cc_instant" and target.reconciliation_status == "invoice_only":
+                    new_status = "provisional"
+                else:
+                    new_status = target.reconciliation_status
+                meta_patch: dict[str, Any] = {
+                    "reconciled_sources": target.metadata.get("reconciled_sources", [])
+                    + [{"type": tx.source_type, "amount": float(tx.amount), "store_name": tx.store_name}]
+                }
+                if tx.source_type == "cc_instant" and target.reconciliation_status == "invoice_only":
+                    if tx.bank:
+                        meta_patch["bank"] = tx.bank
+                    if tx.account_or_card_last4:
+                        meta_patch["account_or_card_last4"] = tx.account_or_card_last4
+                    if tx.raw_flags.get("hsbc_alert_kind"):
+                        meta_patch["hsbc_alert_kind"] = tx.raw_flags["hsbc_alert_kind"]
                 rec_entry: dict[str, Any] = {
                     "source_fingerprint": fp,
                     "source_type": tx.source_type,
@@ -351,17 +606,14 @@ def reconcile_source(
                     "new_amount": None,
                     "einvoice_id": None,
                     "new_status": new_status,
-                    "metadata_patch": {
-                        "reconciled_sources": target.metadata.get("reconciled_sources", [])
-                        + [{"type": tx.source_type, "amount": float(tx.amount), "store_name": tx.store_name}]
-                    },
+                    "metadata_patch": meta_patch,
                 }
                 if upgraded_name:
                     rec_entry["new_store_name"] = upgraded_name
                 plan.reconciles.append(rec_entry)
                 continue
 
-            dup = _find_weak_duplicate(tx, same_owner, consumed_ids)
+            dup = _find_weak_duplicate(tx, same_owner, consumed_ids, aliases=aliases, period_or_ext=period_or_ext)
             if dup:
                 meta["duplicate_of_id"] = dup.id
             plan.inserts.append({
@@ -466,7 +718,7 @@ def reconcile_source(
                     plan.reconciles.append(rec_entry)
                 continue
 
-            dup = _find_weak_duplicate(tx, same_owner, consumed_ids)
+            dup = _find_weak_duplicate(tx, same_owner, consumed_ids, aliases=aliases, period_or_ext=period_or_ext)
             if dup:
                 meta["duplicate_of_id"] = dup.id
             plan.inserts.append({
@@ -513,7 +765,7 @@ def reconcile_source(
                 })
                 continue
 
-            dup = _find_weak_duplicate(tx, same_owner, consumed_ids)
+            dup = _find_weak_duplicate(tx, same_owner, consumed_ids, aliases=aliases, period_or_ext=period_or_ext)
             if dup:
                 meta["duplicate_of_id"] = dup.id
             plan.inserts.append({
@@ -537,7 +789,36 @@ def reconcile_source(
 
         # Case 4: MOF E-Invoice enriches existing card/bank expense (WITHOUT changing provisional status!)
         if tx.source_type == "mof_einvoice":
-            if tx.einvoice_id and any(e.einvoice_id == tx.einvoice_id for e in existing_expenses):
+            if tx.einvoice_id and tx.einvoice_id in all_known_einvs:
+                continue
+
+            # 3-way Uber Eats split reconciliation (restaurant + 優食台灣 fee, or solo platform fee -> Uber Eats CC charge)
+            if tx_idx in uber_prematched:
+                target = uber_prematched[tx_idx]
+                is_fee = _is_uber_eats_fee_invoice(tx.store_name)
+                patch: dict[str, Any] = {
+                    "reconciled_sources": target.metadata.get("reconciled_sources", []) + [
+                        {
+                            "type": "mof_einvoice_uber_split",
+                            "role": "platform_fee" if is_fee else "restaurant",
+                            "einvoice_id": tx.einvoice_id,
+                            "store_name": tx.store_name,
+                            "amount": float(tx.amount),
+                        }
+                    ],
+                }
+                if not is_fee and tx.items:
+                    patch["items"] = tx.items
+                    patch["einvoice_store_name"] = tx.store_name
+                plan.reconciles.append({
+                    "source_fingerprint": fp,
+                    "source_type": tx.source_type,
+                    "target_expense_id": target.id,
+                    "new_amount": None,
+                    "einvoice_id": tx.einvoice_id,
+                    "new_status": target.reconciliation_status,
+                    "metadata_patch": patch,
+                })
                 continue
 
             enrich_pool = [
@@ -584,7 +865,11 @@ def reconcile_source(
                 max_days=3, allow_fx=False, min_similarity=60.0,
                 require_bank=None, aliases=aliases,
             )
-            weak_same = _find_weak_duplicate(tx, same_owner, consumed_ids) if not partner_hit else None
+            weak_same = (
+                _find_weak_duplicate(tx, same_owner, consumed_ids, aliases=aliases, period_or_ext=period_or_ext)
+                if not partner_hit
+                else None
+            )
             dup_target = partner_hit[0] if partner_hit else weak_same
             if dup_target:
                 meta["duplicate_of_id"] = dup_target.id

@@ -14,6 +14,7 @@ class OwnAccount:
     last4: str
     label: str = ""
     prefix: str = ""
+    role: str = "checking"
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ def load_accounts_config(path: Path) -> AccountsConfig:
                 last4=str(a.get("last4", "")).strip(),
                 label=str(a.get("label", "")).strip(),
                 prefix=str(a.get("prefix", "")).strip(),
+                role=str(a.get("role", "checking")).strip() or "checking",
             )
             for a in (raw.get("own_accounts") or [])
         ]
