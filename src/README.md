@@ -9,7 +9,7 @@ Next.js 16 (App Router, Turbopack) + React 19 + Tailwind CSS v4 frontend and Ser
   - **`src/app/actions/`**: Server Actions (`expenses.ts`, `rules.ts`, `recurring.ts`, `goals.ts`, etc.)
 - **`src/components/`**: UI components
   - **`expenses/`**:
-    - [SettlementSummary.tsx](components/expenses/SettlementSummary.tsx) — Couple AA balance card (all-time AA by default, optional `cutover_date` display), partial settlement modal, and settlement history modal with all-ledger scope toggle on non-`all` tabs.
+    - [SettlementSummary.tsx](components/expenses/SettlementSummary.tsx) — Couple AA balance card (all-time AA by default, expandable reconciliation breakdown by payer×target, settlement offset, and year), partial settlement modal, and settlement history modal with all-ledger scope toggle on non-`all` tabs.
     - [ExpenseGroups.tsx](components/expenses/ExpenseGroups.tsx) — Collapsible review & history lists with `useDeferredValue` search, 30-item infinite scroll, negative refund formatting, `DUP` badges, classification method hints, and 1-click 「確認並記住此店」 rule locking.
     - [RecurringBillsPanel.tsx](components/expenses/RecurringBillsPanel.tsx) — V4/V5.1 fixed & recurring bills tab (`housing_transfer`, `living`, `installment`, isolated `card_funding` group, YTD telemetry).
     - [ClassificationRulesPanel.tsx](components/expenses/ClassificationRulesPanel.tsx) — V5 merchant/item classification rule management and conservative auto-lock controls.

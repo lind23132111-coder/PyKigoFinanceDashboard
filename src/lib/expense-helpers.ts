@@ -387,6 +387,123 @@ export interface SettlementAggregateRow {
     settled_by_kigo: number;
 }
 
+export interface SettlementBreakdownPairs {
+    py_both_raw: number;
+    py_kigo_raw: number;
+    py_py_raw: number;
+    kigo_both_raw: number;
+    kigo_py_raw: number;
+    kigo_kigo_raw: number;
+    both_both_raw: number;
+}
+
+export interface SettlementBreakdownYear {
+    year: number;
+    raw_total: number;
+    py_credit: number;
+    py_debit: number;
+    net_diff: number;
+    count: number;
+}
+
+export interface RawSettlementBreakdownInput {
+    pairs?: Partial<Record<keyof SettlementBreakdownPairs, unknown>> | null;
+    by_year?: Array<{
+        year?: unknown;
+        raw_total?: unknown;
+        py_credit?: unknown;
+        py_debit?: unknown;
+        count?: unknown;
+    }> | null;
+    settled_by_py?: unknown;
+    settled_by_kigo?: unknown;
+    settlement_count?: unknown;
+    reviewed_count?: unknown;
+}
+
+export interface SettlementBreakdown {
+    pairs: SettlementBreakdownPairs;
+    py_both_credit: number;
+    py_kigo_credit: number;
+    kigo_both_debit: number;
+    kigo_py_debit: number;
+    shared_total: number;
+    direct_total: number;
+    personal_total: number;
+    all_time_raw_total: number;
+    reviewed_count: number;
+    settled_by_py: number;
+    settled_by_kigo: number;
+    settlement_count: number;
+    by_year: SettlementBreakdownYear[];
+}
+
+function toFiniteNumber(val: unknown): number {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+}
+
+export function buildSettlementBreakdown(
+    raw: RawSettlementBreakdownInput | null | undefined
+): SettlementBreakdown | null {
+    if (!raw || typeof raw !== "object") return null;
+    const p = raw.pairs && typeof raw.pairs === "object" ? raw.pairs : {};
+
+    const pairs: SettlementBreakdownPairs = {
+        py_both_raw: toFiniteNumber(p.py_both_raw),
+        py_kigo_raw: toFiniteNumber(p.py_kigo_raw),
+        py_py_raw: toFiniteNumber(p.py_py_raw),
+        kigo_both_raw: toFiniteNumber(p.kigo_both_raw),
+        kigo_py_raw: toFiniteNumber(p.kigo_py_raw),
+        kigo_kigo_raw: toFiniteNumber(p.kigo_kigo_raw),
+        both_both_raw: toFiniteNumber(p.both_both_raw),
+    };
+
+    const py_both_credit = pairs.py_both_raw * 0.5;
+    const py_kigo_credit = pairs.py_kigo_raw;
+    const kigo_both_debit = pairs.kigo_both_raw * 0.5;
+    const kigo_py_debit = pairs.kigo_py_raw;
+    const shared_total = pairs.py_both_raw + pairs.kigo_both_raw;
+    const direct_total = pairs.py_kigo_raw + pairs.kigo_py_raw;
+    const personal_total = pairs.py_py_raw + pairs.kigo_kigo_raw;
+    const all_time_raw_total = shared_total + direct_total + personal_total + pairs.both_both_raw;
+
+    const by_year: SettlementBreakdownYear[] = Array.isArray(raw.by_year)
+        ? raw.by_year
+              .map((row) => {
+                  const pyCredit = toFiniteNumber(row?.py_credit);
+                  const pyDebit = toFiniteNumber(row?.py_debit);
+                  return {
+                      year: Math.trunc(toFiniteNumber(row?.year)),
+                      raw_total: toFiniteNumber(row?.raw_total),
+                      py_credit: pyCredit,
+                      py_debit: pyDebit,
+                      net_diff: pyCredit - pyDebit,
+                      count: Math.trunc(toFiniteNumber(row?.count)),
+                  };
+              })
+              .filter((row) => row.year > 0)
+              .sort((a, b) => a.year - b.year)
+        : [];
+
+    return {
+        pairs,
+        py_both_credit,
+        py_kigo_credit,
+        kigo_both_debit,
+        kigo_py_debit,
+        shared_total,
+        direct_total,
+        personal_total,
+        all_time_raw_total,
+        reviewed_count: Math.trunc(toFiniteNumber(raw.reviewed_count)),
+        settled_by_py: toFiniteNumber(raw.settled_by_py),
+        settled_by_kigo: toFiniteNumber(raw.settled_by_kigo),
+        settlement_count: Math.trunc(toFiniteNumber(raw.settlement_count)),
+        by_year,
+    };
+}
+
 export interface SplitSettlementSummaryPayload {
     py_credit: number;
     py_debit: number;
@@ -397,11 +514,12 @@ export interface SplitSettlementSummaryPayload {
     balance_status: string;
     abs_balance: number;
     cutover_date: string | null;
+    breakdown: SettlementBreakdown | null;
 }
 
 export function buildSettlementSummaryPayload(
     row: SettlementAggregateRow,
-    options?: { startDate?: string | null; lang?: string }
+    options?: { startDate?: string | null; lang?: string; breakdown?: RawSettlementBreakdownInput | SettlementBreakdown | null }
 ): SplitSettlementSummaryPayload {
     const cutoverDate = resolveSettlementStartDate(options?.startDate);
     const isEn = options?.lang === "en";
@@ -424,6 +542,12 @@ export function buildSettlementSummaryPayload(
             ? "PY 應給付 Kigo"
             : "雙方互不相欠";
 
+    const normalizedBreakdown = options?.breakdown
+        ? "py_both_credit" in options.breakdown
+            ? (options.breakdown as SettlementBreakdown)
+            : buildSettlementBreakdown(options.breakdown)
+        : null;
+
     return {
         py_credit: pyCredit,
         py_debit: pyDebit,
@@ -440,6 +564,7 @@ export function buildSettlementSummaryPayload(
               : "待結算",
         abs_balance: Math.abs(currentBalance),
         cutover_date: cutoverDate,
+        breakdown: normalizedBreakdown,
     };
 }
 
@@ -469,6 +594,17 @@ export function computeSplitSettlementMetrics(
 
     let pyCredit = 0;
     let pyDebit = 0;
+    let reviewedCount = 0;
+    const pairs: SettlementBreakdownPairs = {
+        py_both_raw: 0,
+        py_kigo_raw: 0,
+        py_py_raw: 0,
+        kigo_both_raw: 0,
+        kigo_py_raw: 0,
+        kigo_kigo_raw: 0,
+        both_both_raw: 0,
+    };
+    const yearMap = new Map<number, { raw_total: number; py_credit: number; py_debit: number; count: number }>();
 
     for (const exp of expenses) {
         if (exp.is_reviewed === false || exp.is_dismissed === true) continue;
@@ -478,18 +614,52 @@ export function computeSplitSettlementMetrics(
         const amount = Number(exp.amount) || 0;
         const pBy = String(exp.paid_by).toUpperCase();
         const pFor = String(exp.paid_for).toUpperCase();
+        reviewedCount += 1;
+
+        let expPyCredit = 0;
+        let expPyDebit = 0;
 
         if (pBy === "PY") {
-            if (pFor === "KIGO") pyCredit += amount;
-            else if (pFor === "BOTH") pyCredit += amount * 0.5;
+            if (pFor === "KIGO") {
+                expPyCredit = amount;
+                pairs.py_kigo_raw += amount;
+            } else if (pFor === "BOTH") {
+                expPyCredit = amount * 0.5;
+                pairs.py_both_raw += amount;
+            } else if (pFor === "PY") {
+                pairs.py_py_raw += amount;
+            }
         } else if (pBy === "KIGO") {
-            if (pFor === "PY") pyDebit += amount;
-            else if (pFor === "BOTH") pyDebit += amount * 0.5;
+            if (pFor === "PY") {
+                expPyDebit = amount;
+                pairs.kigo_py_raw += amount;
+            } else if (pFor === "BOTH") {
+                expPyDebit = amount * 0.5;
+                pairs.kigo_both_raw += amount;
+            } else if (pFor === "KIGO") {
+                pairs.kigo_kigo_raw += amount;
+            }
+        } else if (pBy === "BOTH" && pFor === "BOTH") {
+            pairs.both_both_raw += amount;
+        }
+
+        pyCredit += expPyCredit;
+        pyDebit += expPyDebit;
+
+        const yr = Number(String(exp.date).slice(0, 4));
+        if (Number.isFinite(yr) && yr > 0) {
+            const bucket = yearMap.get(yr) || { raw_total: 0, py_credit: 0, py_debit: 0, count: 0 };
+            bucket.raw_total += amount;
+            bucket.py_credit += expPyCredit;
+            bucket.py_debit += expPyDebit;
+            bucket.count += 1;
+            yearMap.set(yr, bucket);
         }
     }
 
     let settledByPY = 0;
     let settledByKigo = 0;
+    let settlementCount = 0;
 
     for (const s of settlements) {
         if (startDate && s.settlement_date < startDate) continue;
@@ -497,9 +667,25 @@ export function computeSplitSettlementMetrics(
 
         const payer = String(s.payer).toUpperCase();
         const amt = Number(s.amount) || 0;
+        settlementCount += 1;
         if (payer === "PY") settledByPY += amt;
         else if (payer === "KIGO") settledByKigo += amt;
     }
+
+    const breakdown = buildSettlementBreakdown({
+        pairs,
+        by_year: Array.from(yearMap.entries()).map(([year, b]) => ({
+            year,
+            raw_total: b.raw_total,
+            py_credit: b.py_credit,
+            py_debit: b.py_debit,
+            count: b.count,
+        })),
+        settled_by_py: settledByPY,
+        settled_by_kigo: settledByKigo,
+        settlement_count: settlementCount,
+        reviewed_count: reviewedCount,
+    });
 
     return buildSettlementSummaryPayload(
         {
@@ -508,7 +694,7 @@ export function computeSplitSettlementMetrics(
             settled_by_py: settledByPY,
             settled_by_kigo: settledByKigo,
         },
-        { startDate, lang: options?.lang }
+        { startDate, lang: options?.lang, breakdown }
     );
 }
 

@@ -425,13 +425,17 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
         });
     }
 
-    // 1. Prefer DB-side aggregation RPC v2 (all-time by default via p_start_date=NULL & eliminates 1,000-row cap)
+    // 1. Prefer DB-side aggregation RPC v2 + breakdown RPC (all-time by default via p_start_date=NULL & eliminates 1,000-row cap)
     if (!endDate) {
-        const rpcRes = await supabase.rpc('get_split_settlement_summary_v2', {
+        const rpcParams = {
             p_project_label: project_label && project_label !== 'all' ? project_label : null,
             p_goal_id: goal_id || null,
             p_start_date: effectiveStartDate,
-        });
+        };
+        const [rpcRes, breakdownRes] = await Promise.all([
+            supabase.rpc('get_split_settlement_summary_v2', rpcParams),
+            supabase.rpc('get_split_settlement_breakdown', rpcParams),
+        ]);
 
         if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
             const row = rpcRes.data[0];
@@ -442,7 +446,11 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
                     settled_by_py: Number(row.settled_by_py) || 0,
                     settled_by_kigo: Number(row.settled_by_kigo) || 0,
                 },
-                { startDate: effectiveStartDate, lang }
+                {
+                    startDate: effectiveStartDate,
+                    lang,
+                    breakdown: !breakdownRes.error && breakdownRes.data ? breakdownRes.data : null,
+                }
             );
         }
     }

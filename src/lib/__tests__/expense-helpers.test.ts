@@ -14,6 +14,7 @@ import {
     resolveSettlementStartDate,
     computeSplitSettlementMetrics,
     buildSettlementSummaryPayload,
+    buildSettlementBreakdown,
     resolveSettlementHistoryView,
 } from "../expense-helpers.ts";
 
@@ -482,5 +483,92 @@ describe("resolveSettlementHistoryView", () => {
         assert.deepEqual(view.scopedItems, []);
         assert.deepEqual(view.allLedgerItems, []);
         assert.equal(view.defaultScope, "tab");
+    });
+});
+
+describe("buildSettlementBreakdown & computeSplitSettlementMetrics breakdown", () => {
+    it("reconciles shared 50%, direct 100%, personal 0%, settlements, and per-year totals to zero discrepancy", () => {
+        const result = computeSplitSettlementMetrics(
+            [
+                { date: "2025-11-10", amount: 10000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                { date: "2025-12-01", amount: 2000, paid_by: "PY", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
+                { date: "2026-04-05", amount: 6000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                { date: "2026-05-01", amount: 1500, paid_by: "Kigo", paid_for: "PY", is_reviewed: true, is_dismissed: false },
+                { date: "2026-05-02", amount: 4000, paid_by: "PY", paid_for: "PY", is_reviewed: true, is_dismissed: false },
+                { date: "2026-05-03", amount: 3000, paid_by: "Kigo", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
+                // Excluded rows (must not leak into breakdown)
+                { date: "2026-06-01", amount: 9999, paid_by: "PY", paid_for: "Both", is_reviewed: false, is_dismissed: false },
+                { date: "2026-06-02", amount: 8888, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: true },
+            ],
+            [
+                { settlement_date: "2026-01-15", amount: 1000, payer: "PY", payee: "Kigo" },
+                { settlement_date: "2026-06-15", amount: 500, payer: "Kigo", payee: "PY" },
+            ]
+        );
+
+        assert.ok(result.breakdown, "Expected breakdown to be populated");
+        const bd = result.breakdown;
+        assert.equal(bd.pairs.py_both_raw, 6000);
+        assert.equal(bd.pairs.py_kigo_raw, 2000);
+        assert.equal(bd.pairs.py_py_raw, 4000);
+        assert.equal(bd.pairs.kigo_both_raw, 10000);
+        assert.equal(bd.pairs.kigo_py_raw, 1500);
+        assert.equal(bd.pairs.kigo_kigo_raw, 3000);
+
+        assert.equal(bd.py_both_credit, 3000);
+        assert.equal(bd.py_kigo_credit, 2000);
+        assert.equal(bd.kigo_both_debit, 5000);
+        assert.equal(bd.kigo_py_debit, 1500);
+        assert.equal(bd.shared_total, 16000);
+        assert.equal(bd.direct_total, 3500);
+        assert.equal(bd.personal_total, 7000);
+        assert.equal(bd.all_time_raw_total, 26500);
+        assert.equal(bd.reviewed_count, 6);
+        assert.equal(bd.settled_by_py, 1000);
+        assert.equal(bd.settled_by_kigo, 500);
+        assert.equal(bd.settlement_count, 2);
+
+        // Exact identity check against summary totals
+        assert.equal(bd.py_both_credit + bd.py_kigo_credit, result.py_credit);
+        assert.equal(bd.kigo_both_debit + bd.kigo_py_debit, result.py_debit);
+        assert.equal(bd.shared_total + bd.direct_total + bd.personal_total, bd.all_time_raw_total);
+
+        // Per-year breakdown ordered ascending by year
+        assert.equal(bd.by_year.length, 2);
+        assert.deepEqual(bd.by_year[0], {
+            year: 2025,
+            raw_total: 12000,
+            py_credit: 2000,
+            py_debit: 5000,
+            net_diff: -3000,
+            count: 2,
+        });
+        assert.deepEqual(bd.by_year[1], {
+            year: 2026,
+            raw_total: 14500,
+            py_credit: 3000,
+            py_debit: 1500,
+            net_diff: 1500,
+            count: 4,
+        });
+    });
+
+    it("handles empty/null raw RPC breakdown input cleanly without NaN", () => {
+        const empty = buildSettlementBreakdown(null);
+        assert.equal(empty, null);
+
+        const zero = buildSettlementBreakdown({
+            pairs: {},
+            by_year: [],
+            settled_by_py: 0,
+            settled_by_kigo: 0,
+            settlement_count: 0,
+            reviewed_count: 0,
+        });
+        assert.ok(zero);
+        assert.equal(zero.all_time_raw_total, 0);
+        assert.equal(zero.personal_total, 0);
+        assert.equal(zero.py_both_credit, 0);
+        assert.deepEqual(zero.by_year, []);
     });
 });

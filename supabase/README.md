@@ -18,11 +18,13 @@ PostgreSQL schema definitions, sequential migrations, and `dev`/`public` sandbox
 | `20261213_reconcile_store_name_upgrade.sql` | V5.2 | Upgrades `ingest_source_batch()` (`public` & `dev`) to support in-place `new_store_name` replacement for generic placeholders (`is_reviewed = FALSE`) |
 | `20261214_aa_cutover_20260401.sql` | V5.3 (2026 Audit) | Introduces `get_split_settlement_summary_v2(p_project_label, p_goal_id, p_start_date)` (`SET search_path = public`) and updates 2-arg `get_split_settlement_summary()` to delegate to v2 |
 | `20261214_aa_all_time_settlement.sql` | V5.4 (P0-1) | Restores `get_split_settlement_summary_v2` default to `p_start_date DATE DEFAULT NULL` (all-time AA including 2025 + all settlements, optional `p_start_date` preserved) and delegates 2-arg `get_split_settlement_summary()` with `NULL` |
+| `20261214_aa_settlement_breakdown.sql` | V5.5 | Adds `get_split_settlement_breakdown(p_project_label, p_goal_id, p_start_date DEFAULT NULL)` returning JSONB payer×target totals, personal spend, settlement offset, and per-year subtotals |
 
 ## Core RPCs
 
 - **`public.get_split_settlement_summary_v2(p_project_label TEXT, p_goal_id UUID, p_start_date DATE DEFAULT NULL)`**: Aggregates `py_credit`, `py_debit`, `settled_by_py`, `settled_by_kigo` over `is_reviewed = TRUE AND is_dismissed = FALSE` (and optional `date >= p_start_date` / `settlement_date >= p_start_date`). Eliminates the PostgREST 1,000-row cap.
 - **`public.get_split_settlement_summary(p_project_label TEXT, p_goal_id UUID)`**: Backwards-compatible wrapper delegating to `_v2(..., NULL)` (zero overload ambiguity).
+- **`public.get_split_settlement_breakdown(p_project_label TEXT, p_goal_id UUID, p_start_date DATE DEFAULT NULL)`**: Returns JSONB reconciliation breakdown (`pairs`, `by_year`, `settled_by_py`, `settled_by_kigo`, `settlement_count`, `reviewed_count`) powering the expandable breakdown in `SettlementSummary`.
 - **`public.ingest_source_batch(p_source JSONB, p_inserts JSONB, p_reconciles JSONB)`** (`SECURITY DEFINER`, `service_role` ONLY): Atomically writes `ingestion_sources`, inserts new `expenses` + `expense_source_links`, and applies reconciliations (including `new_store_name`, `einvoice_id`, `metadata_patch`, and conservative `auto_approve`).
 
 ## Security & Sandbox Parity Notes

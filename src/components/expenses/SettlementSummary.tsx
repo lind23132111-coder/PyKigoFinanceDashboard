@@ -11,7 +11,9 @@ import {
     PenLine,
     Trash2,
     ArrowRightLeft,
-    Layers
+    Layers,
+    ChevronDown,
+    ChevronUp
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatSignedCurrency, resolveSettlementHistoryView } from "@/lib/expense-helpers";
@@ -31,7 +33,10 @@ export const SettlementSummary = memo(function SettlementSummary({
 }) {
     const { t, lang } = useLanguage();
     const isEn = lang === 'en';
+    const [showBreakdown, setShowBreakdown] = useState(false);
     if (!settlement) return null;
+
+    const bd = settlement.breakdown;
 
     const statusTitle = settlement.net_balance === 0
         ? (isEn ? 'Currently Settled' : '目前已結清')
@@ -89,12 +94,145 @@ export const SettlementSummary = memo(function SettlementSummary({
                     <div className="bg-white/5 p-4 rounded-3xl border border-white/10 backdrop-blur-md">
                         <div className="text-[10px] font-black text-slate-500 uppercase mb-1 tracking-widest text-center sm:text-left">{isEn ? 'PY Credit' : 'PY 墊付'}</div>
                         <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">{formatSignedCurrency(settlement.py_credit, "$")}</div>
+                        {bd && (
+                            <div className="text-[10px] text-slate-400 font-semibold mt-1 text-center sm:text-left">
+                                {isEn
+                                    ? `50% shared ${formatSignedCurrency(bd.py_both_credit, "$")} + direct ${formatSignedCurrency(bd.py_kigo_credit, "$")}`
+                                    : `共同 50% ${formatSignedCurrency(bd.py_both_credit, "$")} ＋ 代墊 ${formatSignedCurrency(bd.py_kigo_credit, "$")}`}
+                            </div>
+                        )}
                     </div>
                     <div className="bg-white/5 p-4 rounded-3xl border border-white/10 backdrop-blur-md">
                         <div className="text-[10px] font-black text-slate-500 uppercase mb-1 tracking-widest text-center sm:text-left">{isEn ? 'Kigo Credit' : 'Kigo 墊付'}</div>
                         <div className="text-xl md:text-2xl font-black text-slate-100 text-center sm:text-left">{formatSignedCurrency(settlement.py_debit, "$")}</div>
+                        {bd && (
+                            <div className="text-[10px] text-slate-400 font-semibold mt-1 text-center sm:text-left">
+                                {isEn
+                                    ? `50% shared ${formatSignedCurrency(bd.kigo_both_debit, "$")} + direct ${formatSignedCurrency(bd.kigo_py_debit, "$")}`
+                                    : `共同 50% ${formatSignedCurrency(bd.kigo_both_debit, "$")} ＋ 代墊 ${formatSignedCurrency(bd.kigo_py_debit, "$")}`}
+                            </div>
+                        )}
                     </div>
                 </div>
+
+                {bd && (
+                    <div className="rounded-2xl border border-white/10 bg-white/[0.03] overflow-hidden">
+                        <button
+                            type="button"
+                            onClick={() => setShowBreakdown((v) => !v)}
+                            aria-expanded={showBreakdown}
+                            className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-bold text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+                        >
+                            <span className="flex items-center gap-2">
+                                <Info className="w-3.5 h-3.5 text-indigo-400" />
+                                {showBreakdown
+                                    ? (isEn ? 'Hide Reconciliation Breakdown' : '收合墊付驗算明細')
+                                    : (isEn ? 'Expand Reconciliation Breakdown' : '展開墊付驗算明細（為何與單年總支出不同）')}
+                            </span>
+                            {showBreakdown ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                        </button>
+
+                        {showBreakdown && (
+                            <div className="px-4 pb-4 pt-2 border-t border-white/10 space-y-3 text-xs text-slate-300">
+                                {/* 1. Payer x Target Matrix */}
+                                <div className="space-y-1.5">
+                                    <div className="text-[10px] font-black uppercase tracking-widest text-indigo-300">
+                                        {isEn ? 'All-Time Expense Breakdown' : '全期已確認支出拆解（共 ' + bd.reviewed_count.toLocaleString() + ' 筆）'}
+                                    </div>
+                                    <div className="space-y-1 text-[11px]">
+                                        <div className="flex justify-between gap-2">
+                                            <span className="text-slate-400">{isEn ? 'PY → Shared (50%)' : 'PY 付共同（計 50%）'}</span>
+                                            <span className="font-mono text-slate-200">
+                                                {formatSignedCurrency(bd.pairs.py_both_raw, "$")} → <strong className="text-blue-300">{formatSignedCurrency(bd.py_both_credit, "$")}</strong>
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between gap-2">
+                                            <span className="text-slate-400">{isEn ? 'PY → Kigo (100%)' : 'PY 幫 Kigo 代墊（計 100%）'}</span>
+                                            <span className="font-mono text-slate-200">
+                                                {formatSignedCurrency(bd.pairs.py_kigo_raw, "$")} → <strong className="text-blue-300">{formatSignedCurrency(bd.py_kigo_credit, "$")}</strong>
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between gap-2">
+                                            <span className="text-slate-400">{isEn ? 'Kigo → Shared (50%)' : 'Kigo 付共同（計 50%）'}</span>
+                                            <span className="font-mono text-slate-200">
+                                                {formatSignedCurrency(bd.pairs.kigo_both_raw, "$")} → <strong className="text-emerald-300">{formatSignedCurrency(bd.kigo_both_debit, "$")}</strong>
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between gap-2">
+                                            <span className="text-slate-400">{isEn ? 'Kigo → PY (100%)' : 'Kigo 幫 PY 代墊（計 100%）'}</span>
+                                            <span className="font-mono text-slate-200">
+                                                {formatSignedCurrency(bd.pairs.kigo_py_raw, "$")} → <strong className="text-emerald-300">{formatSignedCurrency(bd.kigo_py_debit, "$")}</strong>
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between gap-2 pt-1 border-t border-white/5">
+                                            <span className="text-slate-500">{isEn ? 'Personal Spend (0% AA)' : '個人消費（不計入 AA：PY / Kigo）'}</span>
+                                            <span className="font-mono text-slate-400">
+                                                {formatSignedCurrency(bd.personal_total, "$")}
+                                                <span className="text-[10px] text-slate-500 ml-1">
+                                                    ({formatSignedCurrency(bd.pairs.py_py_raw, "$")} / {formatSignedCurrency(bd.pairs.kigo_kigo_raw, "$")})
+                                                </span>
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between gap-2 font-bold text-slate-200 pt-1 border-t border-white/10">
+                                            <span>{isEn ? 'All-Time Reviewed Spend' : '全期已確認總支出（共同＋代墊＋個人）'}</span>
+                                            <span className="font-mono">{formatSignedCurrency(bd.all_time_raw_total, "$")}</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* 2. Net Balance Formula */}
+                                <div className="space-y-1 pt-2 border-t border-white/10 text-[11px]">
+                                    <div className="text-[10px] font-black uppercase tracking-widest text-indigo-300 mb-1">
+                                        {isEn ? 'Settlement Formula' : '結算驗算公式'}
+                                    </div>
+                                    <div className="flex justify-between gap-2">
+                                        <span className="text-slate-400">{isEn ? 'Base Diff (PY − Kigo Credit)' : '帳面差額（PY 墊付 − Kigo 墊付）'}</span>
+                                        <span className="font-mono text-slate-200">{formatSignedCurrency(settlement.base_balance, "$")}</span>
+                                    </div>
+                                    <div className="flex justify-between gap-2">
+                                        <span className="text-slate-400">
+                                            {isEn
+                                                ? `Settled Offset (${bd.settlement_count} records)`
+                                                : `歷史清帳沖銷（共 ${bd.settlement_count} 筆：PY 轉 Kigo − Kigo 轉 PY）`}
+                                        </span>
+                                        <span className="font-mono text-indigo-300">
+                                            {bd.settled_by_py - bd.settled_by_kigo >= 0 ? "+" : ""}
+                                            {formatSignedCurrency(bd.settled_by_py - bd.settled_by_kigo, "$")}
+                                        </span>
+                                    </div>
+                                    <div className="flex justify-between gap-2 font-black text-white pt-1 border-t border-white/10">
+                                        <span>{isEn ? 'Net Balance' : '目前淨餘額'}</span>
+                                        <span className="font-mono">{formatSignedCurrency(settlement.net_balance, "$")}</span>
+                                    </div>
+                                </div>
+
+                                {/* 3. Per-Year Breakdown */}
+                                {bd.by_year.length > 0 && (
+                                    <div className="space-y-1.5 pt-2 border-t border-white/10 text-[11px]">
+                                        <div className="text-[10px] font-black uppercase tracking-widest text-indigo-300">
+                                            {isEn ? 'Per-Year Summary' : '分年度小計（上方卡片僅顯示單一區間）'}
+                                        </div>
+                                        {bd.by_year.map((yr: any) => (
+                                            <div key={yr.year} className="flex flex-wrap items-center justify-between gap-2 bg-white/[0.03] px-2.5 py-1.5 rounded-xl">
+                                                <span className="font-bold text-slate-200">
+                                                    {yr.year} <span className="text-[10px] text-slate-500 font-normal">({yr.count}{isEn ? ' tx' : ' 筆'})</span>
+                                                </span>
+                                                <div className="flex items-center gap-3 font-mono text-[10px]">
+                                                    <span className="text-slate-400">{isEn ? 'Total' : '總'} {formatSignedCurrency(yr.raw_total, "$")}</span>
+                                                    <span className="text-blue-300">PY {formatSignedCurrency(yr.py_credit, "$")}</span>
+                                                    <span className="text-emerald-300">Kigo {formatSignedCurrency(yr.py_debit, "$")}</span>
+                                                    <span className={cn("font-bold", yr.net_diff >= 0 ? "text-emerald-300" : "text-amber-300")}>
+                                                        {yr.net_diff >= 0 ? "+" : ""}{formatSignedCurrency(yr.net_diff, "$")}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 <div className="flex items-center gap-3 px-4 py-3 bg-indigo-500/5 border border-indigo-500/10 rounded-2xl">
                     <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full"></div>
