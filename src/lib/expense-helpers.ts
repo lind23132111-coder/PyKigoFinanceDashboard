@@ -359,3 +359,153 @@ export function getClassificationMethodHint(
     }
     return null;
 }
+
+export const AA_SETTLEMENT_CUTOVER_DATE = "2026-04-01";
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function resolveSettlementStartDate(startDate?: string | null): string {
+    if (startDate === undefined || startDate === null) {
+        return AA_SETTLEMENT_CUTOVER_DATE;
+    }
+    const trimmed = String(startDate).trim();
+    if (!trimmed) {
+        return AA_SETTLEMENT_CUTOVER_DATE;
+    }
+    if (!ISO_DATE_RE.test(trimmed)) {
+        throw new Error(`無效起始日期: ${trimmed}`);
+    }
+    return trimmed;
+}
+
+export interface SettlementAggregateRow {
+    py_credit: number;
+    py_debit: number;
+    settled_by_py: number;
+    settled_by_kigo: number;
+}
+
+export interface SplitSettlementSummaryPayload {
+    py_credit: number;
+    py_debit: number;
+    net_balance: number;
+    base_balance: number;
+    settled_total: number;
+    summary: string;
+    balance_status: string;
+    abs_balance: number;
+    cutover_date: string;
+}
+
+export function buildSettlementSummaryPayload(
+    row: SettlementAggregateRow,
+    options?: { startDate?: string | null; lang?: string }
+): SplitSettlementSummaryPayload {
+    const cutoverDate = resolveSettlementStartDate(options?.startDate);
+    const isEn = options?.lang === "en";
+    const pyCredit = Number(row.py_credit) || 0;
+    const pyDebit = Number(row.py_debit) || 0;
+    const settledByPY = Number(row.settled_by_py) || 0;
+    const settledByKigo = Number(row.settled_by_kigo) || 0;
+
+    const baseBalance = pyCredit - pyDebit;
+    const currentBalance = baseBalance + settledByPY - settledByKigo;
+    const summaryText = isEn
+        ? currentBalance > 0
+            ? "Kigo owes PY"
+            : currentBalance < 0
+              ? "PY owes Kigo"
+              : "Balanced (No Debt)"
+        : currentBalance > 0
+          ? "Kigo 應給付 PY"
+          : currentBalance < 0
+            ? "PY 應給付 Kigo"
+            : "雙方互不相欠";
+
+    return {
+        py_credit: pyCredit,
+        py_debit: pyDebit,
+        net_balance: currentBalance,
+        base_balance: baseBalance,
+        settled_total: settledByPY + settledByKigo,
+        summary: summaryText,
+        balance_status: isEn
+            ? currentBalance === 0
+                ? "Settled"
+                : "Pending"
+            : currentBalance === 0
+              ? "已結清"
+              : "待結算",
+        abs_balance: Math.abs(currentBalance),
+        cutover_date: cutoverDate,
+    };
+}
+
+export interface SplitExpenseInput {
+    date: string;
+    amount: number;
+    paid_by: string;
+    paid_for: string;
+    is_reviewed?: boolean;
+    is_dismissed?: boolean;
+}
+
+export interface SplitSettlementInput {
+    settlement_date: string;
+    amount: number;
+    payer: string;
+    payee?: string;
+}
+
+export function computeSplitSettlementMetrics(
+    expenses: SplitExpenseInput[],
+    settlements: SplitSettlementInput[],
+    options?: { startDate?: string | null; endDate?: string | null; lang?: string }
+): SplitSettlementSummaryPayload {
+    const startDate = resolveSettlementStartDate(options?.startDate);
+    const endDate = options?.endDate?.trim() || null;
+
+    let pyCredit = 0;
+    let pyDebit = 0;
+
+    for (const exp of expenses) {
+        if (exp.is_reviewed === false || exp.is_dismissed === true) continue;
+        if (exp.date < startDate) continue;
+        if (endDate && exp.date > endDate) continue;
+
+        const amount = Number(exp.amount) || 0;
+        const pBy = String(exp.paid_by).toUpperCase();
+        const pFor = String(exp.paid_for).toUpperCase();
+
+        if (pBy === "PY") {
+            if (pFor === "KIGO") pyCredit += amount;
+            else if (pFor === "BOTH") pyCredit += amount * 0.5;
+        } else if (pBy === "KIGO") {
+            if (pFor === "PY") pyDebit += amount;
+            else if (pFor === "BOTH") pyDebit += amount * 0.5;
+        }
+    }
+
+    let settledByPY = 0;
+    let settledByKigo = 0;
+
+    for (const s of settlements) {
+        if (s.settlement_date < startDate) continue;
+        if (endDate && s.settlement_date > endDate) continue;
+
+        const payer = String(s.payer).toUpperCase();
+        const amt = Number(s.amount) || 0;
+        if (payer === "PY") settledByPY += amt;
+        else if (payer === "KIGO") settledByKigo += amt;
+    }
+
+    return buildSettlementSummaryPayload(
+        {
+            py_credit: pyCredit,
+            py_debit: pyDebit,
+            settled_by_py: settledByPY,
+            settled_by_kigo: settledByKigo,
+        },
+        { startDate, lang: options?.lang }
+    );
+}

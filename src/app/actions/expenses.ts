@@ -9,6 +9,9 @@ import {
     computePercentChange,
     sanitizeIngestionAnomalies,
     sanitizeExpenseUpdatePayload,
+    resolveSettlementStartDate,
+    buildSettlementSummaryPayload,
+    computeSplitSettlementMetrics,
 } from "@/lib/expense-helpers";
 import { tryAutoLearnFromConfirmedExpenses, getClassificationRules } from "@/app/actions/rules";
 import { getRecurringBills } from "@/app/actions/recurring";
@@ -398,97 +401,62 @@ export async function getIngestionAnomalies(): Promise<IngestionAnomaly[]> {
 }
 
 /**
- * 分帳結算計算 (PY 視視角)
- * Balance = (PY_Credit - PY_Debit) - (Existing Settlements)
+ * 分帳結算計算 (PY 視角，預設自 2026-04-01 起算；3 月底前已手動結清)
+ * Balance = (PY_Credit - PY_Debit) + (Settled_By_PY - Settled_By_Kigo)
  */
 export async function getSplitSettlement(project_label?: string, goal_id?: string, startDate?: string, endDate?: string, lang?: string) {
+    const effectiveStartDate = resolveSettlementStartDate(startDate);
+
     if (process.env.NEXT_PUBLIC_DEMO_MODE === 'true') {
-        const isEn = lang === 'en';
         const mockExpenses = [
-            { id: '1', date: '2026-03-05', amount: 1250, store_name: '微風超市', project_label: '一般帳務', paid_by: 'PY', paid_for: 'Both', is_reviewed: true },
-            { id: '2', date: '2026-03-06', amount: 4500, store_name: '宜家家居', project_label: '新家裝修', paid_by: 'Kigo', paid_for: 'Both', is_reviewed: true },
-            { id: '3', date: '2026-03-08', amount: 320, store_name: '7-11', project_label: '一般帳務', paid_by: 'PY', paid_for: 'PY', is_reviewed: true },
-            { id: '4', date: '2026-03-09', amount: 12000, store_name: '全國電子', project_label: '一般帳務', paid_by: 'PY', paid_for: 'Kigo', is_reviewed: true },
-            { id: '5', date: '2026-03-10', amount: 500, store_name: '星巴克', project_label: '一般帳務', paid_by: 'Kigo', paid_for: 'Both', is_reviewed: true },
-            { id: '6', date: '2026-02-15', amount: 8500, store_name: '特力屋', project_label: '新家裝修', paid_by: 'PY', paid_for: 'Both', is_reviewed: true },
-            { id: '7', date: '2026-02-20', amount: 1500, store_name: '無印良品', project_label: '新家裝修', paid_by: 'Kigo', paid_for: 'PY', is_reviewed: true }
+            { id: '1', date: '2026-04-05', amount: 1250, store_name: '微風超市', project_label: '一般帳務', paid_by: 'PY', paid_for: 'Both', is_reviewed: true, is_dismissed: false },
+            { id: '2', date: '2026-04-06', amount: 4500, store_name: '宜家家居', project_label: '新家裝修', paid_by: 'Kigo', paid_for: 'Both', is_reviewed: true, is_dismissed: false },
+            { id: '3', date: '2026-04-08', amount: 320, store_name: '7-11', project_label: '一般帳務', paid_by: 'PY', paid_for: 'PY', is_reviewed: true, is_dismissed: false },
+            { id: '4', date: '2026-04-09', amount: 12000, store_name: '全國電子', project_label: '一般帳務', paid_by: 'PY', paid_for: 'Kigo', is_reviewed: true, is_dismissed: false },
+            { id: '5', date: '2026-04-10', amount: 500, store_name: '星巴克', project_label: '一般帳務', paid_by: 'Kigo', paid_for: 'Both', is_reviewed: true, is_dismissed: false },
+            { id: '6', date: '2026-02-15', amount: 8500, store_name: '特力屋', project_label: '新家裝修', paid_by: 'PY', paid_for: 'Both', is_reviewed: true, is_dismissed: false },
+            { id: '7', date: '2026-02-20', amount: 1500, store_name: '無印良品', project_label: '新家裝修', paid_by: 'Kigo', paid_for: 'PY', is_reviewed: true, is_dismissed: false }
         ];
 
-        let filtered = mockExpenses;
-        if (startDate) filtered = filtered.filter(e => e.date >= startDate);
-        if (endDate) filtered = filtered.filter(e => e.date <= endDate);
-        if (project_label && project_label !== 'all') filtered = filtered.filter(e => e.project_label === project_label);
+        return computeSplitSettlementMetrics(mockExpenses, [], {
+            startDate: effectiveStartDate,
+            endDate,
+            lang,
+        });
+    }
 
-        let tpC_total = 0, tpD_total = 0;
-
-        (mockExpenses as any[]).forEach(exp => {
-            if (!exp.is_reviewed) return;
-
-            const amount = Number(exp.amount);
-            const pBy = String(exp.paid_by).toUpperCase();
-            const pFor = String(exp.paid_for).toUpperCase();
-
-            if (pBy === 'PY') {
-                if (pFor === 'KIGO') tpC_total += amount;
-                else if (pFor === 'BOTH') tpC_total += amount * 0.5;
-            } else if (pBy === 'KIGO') {
-                if (pFor === 'PY') tpD_total += amount;
-                else if (pFor === 'BOTH') tpD_total += amount * 0.5;
-            }
+    // 1. Prefer DB-side aggregation RPC v2 (enforces 2026-04-01 AA cutover & eliminates 1,000-row cap)
+    if (!endDate) {
+        const rpcRes = await supabase.rpc('get_split_settlement_summary_v2', {
+            p_project_label: project_label && project_label !== 'all' ? project_label : null,
+            p_goal_id: goal_id || null,
+            p_start_date: effectiveStartDate,
         });
 
-        const currentBalance = tpC_total - tpD_total;
-        const summaryText = isEn
-            ? (currentBalance > 0 ? "Kigo owes PY" : currentBalance < 0 ? "PY owes Kigo" : "Balanced (No Debt)")
-            : (currentBalance > 0 ? "Kigo 應給付 PY" : currentBalance < 0 ? "PY 應給付 Kigo" : "雙方互不相欠");
-
-        return {
-            py_credit: tpC_total,
-            py_debit: tpD_total,
-            net_balance: currentBalance,
-            base_balance: currentBalance,
-            settled_total: 0,
-            summary: summaryText,
-            balance_status: isEn ? (currentBalance === 0 ? "Settled" : "Pending") : (currentBalance === 0 ? "已結清" : "待結算"),
-            abs_balance: Math.abs(currentBalance)
-        };
+        if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
+            const row = rpcRes.data[0];
+            return buildSettlementSummaryPayload(
+                {
+                    py_credit: Number(row.py_credit) || 0,
+                    py_debit: Number(row.py_debit) || 0,
+                    settled_by_py: Number(row.settled_by_py) || 0,
+                    settled_by_kigo: Number(row.settled_by_kigo) || 0,
+                },
+                { startDate: effectiveStartDate, lang }
+            );
+        }
     }
 
-    // 1. Prefer DB-side aggregation RPC (eliminates PostgREST 1,000-row silent truncation)
-    const rpcRes = await supabase.rpc('get_split_settlement_summary', {
-        p_project_label: project_label && project_label !== 'all' ? project_label : null,
-        p_goal_id: goal_id || null
-    });
-
-    if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
-        const row = rpcRes.data[0];
-        const totalPYCredit_AllTime = Number(row.py_credit) || 0;
-        const totalPYDebit_AllTime = Number(row.py_debit) || 0;
-        const settledAmountByPY = Number(row.settled_by_py) || 0;
-        const settledAmountByKigo = Number(row.settled_by_kigo) || 0;
-
-        const baseBalance = totalPYCredit_AllTime - totalPYDebit_AllTime;
-        const currentBalance = baseBalance + settledAmountByPY - settledAmountByKigo;
-
-        return {
-            py_credit: totalPYCredit_AllTime,
-            py_debit: totalPYDebit_AllTime,
-            net_balance: currentBalance,
-            base_balance: baseBalance,
-            settled_total: settledAmountByPY + settledAmountByKigo,
-            summary: currentBalance > 0 ? "Kigo 應給付 PY" : currentBalance < 0 ? "PY 應給付 Kigo" : "雙方互不相欠",
-            abs_balance: Math.abs(currentBalance)
-        };
-    }
-
-    // Fallback (if V3 RPC not applied yet): paginated fetch to still prevent 1,000-row truncation
+    // Fallback (if v2 RPC not applied yet or endDate specified): paginated fetch with cutover filter
     const fetchExpensesPaginated = (includeDismissed: boolean) =>
-        fetchAllRows<{ amount: number; paid_by: string; paid_for: string }>((from, to) => {
+        fetchAllRows<{ date: string; amount: number; paid_by: string; paid_for: string }>((from, to) => {
             let q = supabase
                 .from('expenses')
-                .select('amount, paid_by, paid_for')
-                .eq('is_reviewed', true);
+                .select('date, amount, paid_by, paid_for')
+                .eq('is_reviewed', true)
+                .gte('date', effectiveStartDate);
             if (includeDismissed) q = q.eq('is_dismissed', false);
+            if (endDate) q = q.lte('date', endDate);
             return q.range(from, to);
         });
 
@@ -497,58 +465,25 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
         expRes = await fetchExpensesPaginated(false);
     }
 
-    const setlRes = await fetchAllRows<{ amount: number; payer: string; payee: string }>((from, to) => {
-        let q = supabase.from('settlements').select('amount, payer, payee');
+    const setlRes = await fetchAllRows<{ settlement_date: string; amount: number; payer: string; payee: string }>((from, to) => {
+        let q = supabase
+            .from('settlements')
+            .select('settlement_date, amount, payer, payee')
+            .gte('settlement_date', effectiveStartDate);
+        if (endDate) q = q.lte('settlement_date', endDate);
         if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
         if (goal_id) q = q.eq('goal_id', goal_id);
         return q.range(from, to);
     });
 
-    const allExpData = expRes.data || [];
-    const pastSetl = setlRes.data || [];
-
     if (expRes.error) throw expRes.error;
     if (setlRes.error) throw setlRes.error;
 
-    let totalPYCredit_AllTime = 0;
-    let totalPYDebit_AllTime = 0;
-
-    allExpData.forEach((exp: any) => {
-        const amount = Number(exp.amount);
-        const pBy = String(exp.paid_by).toUpperCase();
-        const pFor = String(exp.paid_for).toUpperCase();
-
-        if (pBy === 'PY') {
-            if (pFor === 'KIGO') totalPYCredit_AllTime += amount;
-            else if (pFor === 'BOTH') totalPYCredit_AllTime += amount * 0.5;
-        } else if (pBy === 'KIGO') {
-            if (pFor === 'PY') totalPYDebit_AllTime += amount;
-            else if (pFor === 'BOTH') totalPYDebit_AllTime += amount * 0.5;
-        }
-    });
-
-    let settledAmountByPY = 0;
-    let settledAmountByKigo = 0;
-
-    (pastSetl as any[])?.forEach((s: any) => {
-        const payer = String(s.payer).toUpperCase();
-        if (payer === 'PY') settledAmountByPY += Number(s.amount);
-        if (payer === 'KIGO') settledAmountByKigo += Number(s.amount);
-    });
-
-    // 3. Card stats should be ALL-TIME and ONLY include reviewed items
-    const baseBalance = totalPYCredit_AllTime - totalPYDebit_AllTime;
-    const currentBalance = baseBalance + settledAmountByPY - settledAmountByKigo;
-
-    return {
-        py_credit: totalPYCredit_AllTime,
-        py_debit: totalPYDebit_AllTime,
-        net_balance: currentBalance,
-        base_balance: baseBalance,
-        settled_total: settledAmountByPY + settledAmountByKigo,
-        summary: currentBalance > 0 ? "Kigo 應給付 PY" : currentBalance < 0 ? "PY 應給付 Kigo" : "雙方互不相欠",
-        abs_balance: Math.abs(currentBalance)
-    };
+    return computeSplitSettlementMetrics(
+        (expRes.data || []).map(e => ({ ...e, is_reviewed: true, is_dismissed: false })),
+        setlRes.data || [],
+        { startDate: effectiveStartDate, endDate, lang }
+    );
 }
 
 export async function getExpensesSummary(filters?: {

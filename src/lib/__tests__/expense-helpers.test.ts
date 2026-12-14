@@ -11,6 +11,10 @@ import {
     sanitizeIngestionAnomalies,
     sanitizeExpenseUpdatePayload,
     getClassificationMethodHint,
+    AA_SETTLEMENT_CUTOVER_DATE,
+    resolveSettlementStartDate,
+    computeSplitSettlementMetrics,
+    buildSettlementSummaryPayload,
 } from "../expense-helpers.ts";
 
 describe("formatSignedTwd & formatSignedCurrency", () => {
@@ -343,5 +347,79 @@ describe("getClassificationMethodHint", () => {
         assert.equal(getClassificationMethodHint("recurring"), "固定週期");
         assert.equal(getClassificationMethodHint(undefined), null);
         assert.equal(getClassificationMethodHint("unknown"), null);
+    });
+});
+
+describe("AA settlement 2026-04-01 cutover helpers", () => {
+    it("resolves default cutover date 2026-04-01 and rejects malformed dates", () => {
+        assert.equal(AA_SETTLEMENT_CUTOVER_DATE, "2026-04-01");
+        assert.equal(resolveSettlementStartDate(), "2026-04-01");
+        assert.equal(resolveSettlementStartDate(null), "2026-04-01");
+        assert.equal(resolveSettlementStartDate("   "), "2026-04-01");
+        assert.equal(resolveSettlementStartDate("2026-05-15"), "2026-05-15");
+        assert.throws(() => resolveSettlementStartDate("2026/04/01"), /無效起始日期/);
+        assert.throws(() => resolveSettlementStartDate("not-a-date"), /無效起始日期/);
+    });
+
+    it("excludes pre-cutover expenses and settlements while keeping exact boundary 2026-04-01", () => {
+        const result = computeSplitSettlementMetrics(
+            [
+                // Pre-April (excluded)
+                { date: "2026-03-31", amount: 10000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                { date: "2025-12-31", amount: 50000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                // Exact boundary 2026-04-01 (included)
+                { date: "2026-04-01", amount: 2000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                // Post-April various pairs
+                { date: "2026-04-10", amount: 46000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                { date: "2026-07-19", amount: 6000, paid_by: "Kigo", paid_for: "PY", is_reviewed: true, is_dismissed: false },
+                { date: "2026-09-16", amount: 3980, paid_by: "PY", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
+                // Personal / shared pool (0 AA)
+                { date: "2026-05-01", amount: 9000, paid_by: "PY", paid_for: "PY", is_reviewed: true, is_dismissed: false },
+                { date: "2026-05-02", amount: 8000, paid_by: "Kigo", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
+                { date: "2026-05-03", amount: 7000, paid_by: "Both", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                // Dismissed & unreviewed (excluded)
+                { date: "2026-06-01", amount: 5000, paid_by: "PY", paid_for: "Kigo", is_reviewed: true, is_dismissed: true },
+                { date: "2026-06-02", amount: 5000, paid_by: "Kigo", paid_for: "PY", is_reviewed: false, is_dismissed: false },
+            ],
+            [
+                // Pre-April settlement (excluded)
+                { settlement_date: "2026-03-19", amount: 50000, payer: "PY", payee: "Kigo" },
+                // Post-April settlement (included)
+                { settlement_date: "2026-04-01", amount: 10000, payer: "PY", payee: "Kigo" },
+            ]
+        );
+
+        // py_credit = 2000*0.5 + 3980 = 4980
+        // py_debit  = 46000*0.5 + 6000 = 29000
+        // base_balance = 4980 - 29000 = -24020
+        // settled_by_py = 10000 -> net_balance = -14020
+        assert.equal(result.cutover_date, "2026-04-01");
+        assert.equal(result.py_credit, 4980);
+        assert.equal(result.py_debit, 29000);
+        assert.equal(result.base_balance, -24020);
+        assert.equal(result.settled_total, 10000);
+        assert.equal(result.net_balance, -14020);
+        assert.equal(result.abs_balance, 14020);
+        assert.equal(result.summary, "PY 應給付 Kigo");
+        assert.equal(result.balance_status, "待結算");
+    });
+
+    it("handles empty inputs, balanced zero state, refunds, and English localization", () => {
+        const empty = computeSplitSettlementMetrics([], [], { lang: "en" });
+        assert.equal(empty.net_balance, 0);
+        assert.equal(empty.abs_balance, 0);
+        assert.equal(empty.summary, "Balanced (No Debt)");
+        assert.equal(empty.balance_status, "Settled");
+        assert.equal(empty.cutover_date, "2026-04-01");
+
+        const payload = buildSettlementSummaryPayload(
+            { py_credit: 5000, py_debit: 2000, settled_by_py: 0, settled_by_kigo: 1000 },
+            { startDate: "2026-04-01", lang: "en" }
+        );
+        assert.equal(payload.base_balance, 3000);
+        assert.equal(payload.net_balance, 2000);
+        assert.equal(payload.abs_balance, 2000);
+        assert.equal(payload.summary, "Kigo owes PY");
+        assert.equal(payload.balance_status, "Pending");
     });
 });

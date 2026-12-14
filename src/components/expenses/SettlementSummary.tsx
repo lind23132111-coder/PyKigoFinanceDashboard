@@ -14,7 +14,7 @@ import {
     Layers
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { formatSignedCurrency } from "@/lib/expense-helpers";
+import { AA_SETTLEMENT_CUTOVER_DATE, formatSignedCurrency } from "@/lib/expense-helpers";
 import { useLanguage } from "@/context/LanguageContext";
 
 /**
@@ -44,9 +44,16 @@ export const SettlementSummary = memo(function SettlementSummary({
 
             <div className="relative z-10 flex flex-col h-full space-y-6">
                 <div>
-                    <div className="flex items-center gap-2 mb-3">
-                        <div className="w-2 h-2 bg-indigo-400 rounded-full animate-pulse"></div>
-                        <span className="text-[10px] font-black uppercase tracking-[0.25em] text-indigo-300">Live Settlement Status</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                        <div className="flex items-center gap-2">
+                            <div className="w-2 h-2 bg-indigo-400 rounded-full animate-pulse"></div>
+                            <span className="text-[10px] font-black uppercase tracking-[0.25em] text-indigo-300">Live Settlement Status</span>
+                        </div>
+                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-slate-300 tracking-wide">
+                            {isEn
+                                ? `AA Since ${settlement.cutover_date || AA_SETTLEMENT_CUTOVER_DATE} (Pre-Apr Settled)`
+                                : `AA 起算：${settlement.cutover_date || AA_SETTLEMENT_CUTOVER_DATE}（3 月底前已結清）`}
+                        </span>
                     </div>
 
                     <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
@@ -166,11 +173,16 @@ export function SettlementHistoryModal({
                                         {item.payer}
                                     </div>
                                     <div className="flex flex-col">
-                                        <div className="font-bold text-gray-900 flex items-center gap-2">
+                                        <div className="font-bold text-gray-900 flex items-center gap-2 flex-wrap">
                                             $ {item.amount.toLocaleString()}
                                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 font-bold uppercase tracking-wider">
                                                 Paid to {item.payee}
                                             </span>
+                                            {item.settlement_date && item.settlement_date < AA_SETTLEMENT_CUTOVER_DATE && (
+                                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 font-bold tracking-wide">
+                                                    {isEn ? 'Pre-Apr Settled' : '歷史已結清（不計入新期 AA）'}
+                                                </span>
+                                            )}
                                         </div>
                                         <div className="text-xs font-semibold text-gray-400 mt-0.5">
                                             {item.settlement_date} • {item.notes || (isEn ? 'No notes' : '無備註')}
