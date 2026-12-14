@@ -16,12 +16,13 @@ PostgreSQL schema definitions, sequential migrations, and `dev`/`public` sandbox
 | `20261213_classification_rules_v5.sql` | V5 | `classification_rules` table + V5 conservative auto-lock support inside `ingest_source_batch()` |
 | `20261213_recurring_card_funding_v5_1.sql` | V5.1 | Extends `recurring_bills.bill_group` check constraint with `'card_funding'` |
 | `20261213_reconcile_store_name_upgrade.sql` | V5.2 | Upgrades `ingest_source_batch()` (`public` & `dev`) to support in-place `new_store_name` replacement for generic placeholders (`is_reviewed = FALSE`) |
-| `20261214_aa_cutover_20260401.sql` | V5.3 (2026 Audit) | Introduces `get_split_settlement_summary_v2(p_project_label, p_goal_id, p_start_date DEFAULT DATE '2026-04-01')` (`SET search_path = public`) and updates 2-arg `get_split_settlement_summary()` to delegate with `DATE '2026-04-01'` |
+| `20261214_aa_cutover_20260401.sql` | V5.3 (2026 Audit) | Introduces `get_split_settlement_summary_v2(p_project_label, p_goal_id, p_start_date)` (`SET search_path = public`) and updates 2-arg `get_split_settlement_summary()` to delegate to v2 |
+| `20261214_aa_all_time_settlement.sql` | V5.4 (P0-1) | Restores `get_split_settlement_summary_v2` default to `p_start_date DATE DEFAULT NULL` (all-time AA including 2025 + all settlements, optional `p_start_date` preserved) and delegates 2-arg `get_split_settlement_summary()` with `NULL` |
 
 ## Core RPCs
 
-- **`public.get_split_settlement_summary_v2(p_project_label TEXT, p_goal_id UUID, p_start_date DATE DEFAULT '2026-04-01')`**: Aggregates `py_credit`, `py_debit`, `settled_by_py`, `settled_by_kigo` over `is_reviewed = TRUE AND is_dismissed = FALSE AND date >= p_start_date` and `settlement_date >= p_start_date`. Eliminates the PostgREST 1,000-row cap.
-- **`public.get_split_settlement_summary(p_project_label TEXT, p_goal_id UUID)`**: Backwards-compatible wrapper delegating to `_v2(..., DATE '2026-04-01')` (zero overload ambiguity).
+- **`public.get_split_settlement_summary_v2(p_project_label TEXT, p_goal_id UUID, p_start_date DATE DEFAULT NULL)`**: Aggregates `py_credit`, `py_debit`, `settled_by_py`, `settled_by_kigo` over `is_reviewed = TRUE AND is_dismissed = FALSE` (and optional `date >= p_start_date` / `settlement_date >= p_start_date`). Eliminates the PostgREST 1,000-row cap.
+- **`public.get_split_settlement_summary(p_project_label TEXT, p_goal_id UUID)`**: Backwards-compatible wrapper delegating to `_v2(..., NULL)` (zero overload ambiguity).
 - **`public.ingest_source_batch(p_source JSONB, p_inserts JSONB, p_reconciles JSONB)`** (`SECURITY DEFINER`, `service_role` ONLY): Atomically writes `ingestion_sources`, inserts new `expenses` + `expense_source_links`, and applies reconciliations (including `new_store_name`, `einvoice_id`, `metadata_patch`, and conservative `auto_approve`).
 
 ## Security & Sandbox Parity Notes

@@ -14,7 +14,7 @@ import {
     Layers
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { AA_SETTLEMENT_CUTOVER_DATE, formatSignedCurrency } from "@/lib/expense-helpers";
+import { formatSignedCurrency, resolveSettlementHistoryView } from "@/lib/expense-helpers";
 import { useLanguage } from "@/context/LanguageContext";
 
 /**
@@ -50,9 +50,9 @@ export const SettlementSummary = memo(function SettlementSummary({
                             <span className="text-[10px] font-black uppercase tracking-[0.25em] text-indigo-300">Live Settlement Status</span>
                         </div>
                         <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-slate-300 tracking-wide">
-                            {isEn
-                                ? `AA Since ${settlement.cutover_date || AA_SETTLEMENT_CUTOVER_DATE} (Pre-Apr Settled)`
-                                : `AA 起算：${settlement.cutover_date || AA_SETTLEMENT_CUTOVER_DATE}（3 月底前已結清）`}
+                            {settlement.cutover_date
+                                ? (isEn ? `AA Since ${settlement.cutover_date}` : `AA 起算：${settlement.cutover_date}`)
+                                : (isEn ? 'All-Time AA' : '全期累計 AA')}
                         </span>
                     </div>
 
@@ -124,17 +124,25 @@ export const SettlementSummary = memo(function SettlementSummary({
  */
 export function SettlementHistoryModal({
     history,
+    activeTab = 'all',
     onClose,
     onDelete,
     onEdit
 }: {
     history: any[],
+    activeTab?: string,
     onClose: () => void,
     onDelete?: (id: string) => void,
     onEdit?: (item: any) => void
 }) {
     const { lang } = useLanguage();
     const isEn = lang === 'en';
+    const view = resolveSettlementHistoryView(history, activeTab);
+    const [scope, setScope] = useState<'tab' | 'all'>(view.defaultScope);
+    const displayedItems = view.isScopedTab
+        ? (scope === 'tab' ? view.scopedItems : view.allLedgerItems)
+        : view.allItems;
+    const isShowingAllFallback = view.isScopedTab && scope === 'all' && view.scopedItems.length === 0 && view.allLedgerItems.length > 0;
 
     return (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[150] flex items-center justify-center p-4">
@@ -154,16 +162,62 @@ export function SettlementHistoryModal({
                     </button>
                 </div>
 
+                {view.isScopedTab && (
+                    <div className="px-6 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 bg-white">
+                        <div className="inline-flex rounded-xl bg-gray-100 p-1 text-xs font-bold">
+                            <button
+                                type="button"
+                                onClick={() => setScope('tab')}
+                                className={cn(
+                                    "px-3 py-1.5 rounded-lg transition-all",
+                                    scope === 'tab' ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"
+                                )}
+                            >
+                                {isEn ? `This Tab (${view.scopedItems.length})` : `本分頁 (${view.scopedItems.length})`}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setScope('all')}
+                                className={cn(
+                                    "px-3 py-1.5 rounded-lg transition-all",
+                                    scope === 'all' ? "bg-white text-indigo-600 shadow-sm" : "text-gray-500 hover:text-gray-700"
+                                )}
+                            >
+                                {isEn ? `All Ledger (${view.allLedgerItems.length})` : `全帳本結算 (${view.allLedgerItems.length})`}
+                            </button>
+                        </div>
+                        {isShowingAllFallback && (
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 bg-indigo-50 px-3 py-1 rounded-full">
+                                <Info className="w-3.5 h-3.5 shrink-0" />
+                                {isEn
+                                    ? `No tab-specific records; showing ${view.allLedgerItems.length} all-ledger settlements`
+                                    : `此分頁尚無獨立結算，以下顯示全帳本紀錄（${view.allLedgerItems.length} 筆）`}
+                            </span>
+                        )}
+                    </div>
+                )}
+
                 <div className="p-6 overflow-y-auto space-y-4 no-scrollbar">
-                    {history.length === 0 ? (
+                    {displayedItems.length === 0 ? (
                         <div className="py-20 text-center">
                             <div className="w-16 h-16 bg-gray-50 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-dashed border-gray-200">
                                 <History className="w-8 h-8 text-gray-300" />
                             </div>
                             <p className="text-gray-400 font-bold">{isEn ? 'No settlement history yet' : '尚無結算紀錄'}</p>
+                            {view.isScopedTab && scope === 'tab' && view.allLedgerItems.length > 0 && (
+                                <button
+                                    type="button"
+                                    onClick={() => setScope('all')}
+                                    className="mt-4 px-4 py-2 rounded-xl bg-indigo-50 text-indigo-600 text-xs font-bold hover:bg-indigo-100 transition-colors"
+                                >
+                                    {isEn
+                                        ? `View All-Ledger Settlements (${view.allLedgerItems.length})`
+                                        : `查看全帳本結算紀錄（${view.allLedgerItems.length} 筆）`}
+                                </button>
+                            )}
                         </div>
                     ) : (
-                        history.map((item) => (
+                        displayedItems.map((item) => (
                             <div key={item.id} className="group flex items-center justify-between p-4 rounded-2xl border border-gray-100 hover:border-indigo-100 hover:bg-indigo-50/30 transition-all">
                                 <div className="flex items-center gap-4">
                                     <div className={cn(
@@ -178,11 +232,6 @@ export function SettlementHistoryModal({
                                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 font-bold uppercase tracking-wider">
                                                 Paid to {item.payee}
                                             </span>
-                                            {item.settlement_date && item.settlement_date < AA_SETTLEMENT_CUTOVER_DATE && (
-                                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 font-bold tracking-wide">
-                                                    {isEn ? 'Pre-Apr Settled' : '歷史已結清（不計入新期 AA）'}
-                                                </span>
-                                            )}
                                         </div>
                                         <div className="text-xs font-semibold text-gray-400 mt-0.5">
                                             {item.settlement_date} • {item.notes || (isEn ? 'No notes' : '無備註')}

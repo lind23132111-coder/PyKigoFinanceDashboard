@@ -401,7 +401,7 @@ export async function getIngestionAnomalies(): Promise<IngestionAnomaly[]> {
 }
 
 /**
- * 分帳結算計算 (PY 視角，預設自 2026-04-01 起算；3 月底前已手動結清)
+ * 分帳結算計算 (PY 視角，預設全期不切點；支援選擇性傳入 startDate)
  * Balance = (PY_Credit - PY_Debit) + (Settled_By_PY - Settled_By_Kigo)
  */
 export async function getSplitSettlement(project_label?: string, goal_id?: string, startDate?: string, endDate?: string, lang?: string) {
@@ -425,7 +425,7 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
         });
     }
 
-    // 1. Prefer DB-side aggregation RPC v2 (enforces 2026-04-01 AA cutover & eliminates 1,000-row cap)
+    // 1. Prefer DB-side aggregation RPC v2 (all-time by default via p_start_date=NULL & eliminates 1,000-row cap)
     if (!endDate) {
         const rpcRes = await supabase.rpc('get_split_settlement_summary_v2', {
             p_project_label: project_label && project_label !== 'all' ? project_label : null,
@@ -447,14 +447,14 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
         }
     }
 
-    // Fallback (if v2 RPC not applied yet or endDate specified): paginated fetch with cutover filter
+    // Fallback (if v2 RPC not applied yet or endDate specified): paginated fetch
     const fetchExpensesPaginated = (includeDismissed: boolean) =>
         fetchAllRows<{ date: string; amount: number; paid_by: string; paid_for: string }>((from, to) => {
             let q = supabase
                 .from('expenses')
                 .select('date, amount, paid_by, paid_for')
-                .eq('is_reviewed', true)
-                .gte('date', effectiveStartDate);
+                .eq('is_reviewed', true);
+            if (effectiveStartDate) q = q.gte('date', effectiveStartDate);
             if (includeDismissed) q = q.eq('is_dismissed', false);
             if (endDate) q = q.lte('date', endDate);
             return q.range(from, to);
@@ -468,8 +468,8 @@ export async function getSplitSettlement(project_label?: string, goal_id?: strin
     const setlRes = await fetchAllRows<{ settlement_date: string; amount: number; payer: string; payee: string }>((from, to) => {
         let q = supabase
             .from('settlements')
-            .select('settlement_date, amount, payer, payee')
-            .gte('settlement_date', effectiveStartDate);
+            .select('settlement_date, amount, payer, payee');
+        if (effectiveStartDate) q = q.gte('settlement_date', effectiveStartDate);
         if (endDate) q = q.lte('settlement_date', endDate);
         if (project_label && project_label !== 'all') q = q.eq('project_label', project_label);
         if (goal_id) q = q.eq('goal_id', goal_id);
@@ -987,7 +987,7 @@ export async function getExpensesPageBundle(params: {
         }, params.lang),
         getUnreviewedCount(),
         getSplitSettlement(projectLabel, goalId, undefined, undefined, params.lang),
-        getSettlementHistory(projectLabel, goalId),
+        getSettlementHistory(),
         getExpenseStats(
             isProjectTab ? "" : params.startDate,
             isProjectTab ? "" : params.endDate,

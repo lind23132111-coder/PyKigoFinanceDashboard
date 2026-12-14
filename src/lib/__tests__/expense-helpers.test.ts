@@ -11,10 +11,10 @@ import {
     sanitizeIngestionAnomalies,
     sanitizeExpenseUpdatePayload,
     getClassificationMethodHint,
-    AA_SETTLEMENT_CUTOVER_DATE,
     resolveSettlementStartDate,
     computeSplitSettlementMetrics,
     buildSettlementSummaryPayload,
+    resolveSettlementHistoryView,
 } from "../expense-helpers.ts";
 
 describe("formatSignedTwd & formatSignedCurrency", () => {
@@ -184,6 +184,7 @@ describe("sanitizeIngestionAnomalies", () => {
             "sinopac_bank_stmt",
             "sinopac_autodebit",
             "hsbc_cc_instant",
+            "hsbc_cc_local",
             "hsbc_stmt",
             "taishin_cc_stmt",
             "taishin_bank_stmt",
@@ -350,29 +351,30 @@ describe("getClassificationMethodHint", () => {
     });
 });
 
-describe("AA settlement 2026-04-01 cutover helpers", () => {
-    it("resolves default cutover date 2026-04-01 and rejects malformed dates", () => {
-        assert.equal(AA_SETTLEMENT_CUTOVER_DATE, "2026-04-01");
-        assert.equal(resolveSettlementStartDate(), "2026-04-01");
-        assert.equal(resolveSettlementStartDate(null), "2026-04-01");
-        assert.equal(resolveSettlementStartDate("   "), "2026-04-01");
+describe("AA settlement all-time & optional range helpers", () => {
+    it("resolves null (all-time) by default and validates explicit ISO start dates", () => {
+        assert.equal(resolveSettlementStartDate(), null);
+        assert.equal(resolveSettlementStartDate(null), null);
+        assert.equal(resolveSettlementStartDate("   "), null);
         assert.equal(resolveSettlementStartDate("2026-05-15"), "2026-05-15");
+        assert.equal(resolveSettlementStartDate(" 2026-04-01 "), "2026-04-01");
         assert.throws(() => resolveSettlementStartDate("2026/04/01"), /無效起始日期/);
         assert.throws(() => resolveSettlementStartDate("not-a-date"), /無效起始日期/);
     });
 
-    it("excludes pre-cutover expenses and settlements while keeping exact boundary 2026-04-01", () => {
+    it("includes 2025, Q1, and post-April expenses and all settlements by default (all-time)", () => {
         const result = computeSplitSettlementMetrics(
             [
-                // Pre-April (excluded)
-                { date: "2026-03-31", amount: 10000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                // 2025 & Q1 (must be included by default!)
                 { date: "2025-12-31", amount: 50000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
-                // Exact boundary 2026-04-01 (included)
+                { date: "2026-03-31", amount: 10000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                // Post-April
                 { date: "2026-04-01", amount: 2000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
-                // Post-April various pairs
                 { date: "2026-04-10", amount: 46000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
                 { date: "2026-07-19", amount: 6000, paid_by: "Kigo", paid_for: "PY", is_reviewed: true, is_dismissed: false },
                 { date: "2026-09-16", amount: 3980, paid_by: "PY", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
+                // Refund (negative amount reduces credit/debit)
+                { date: "2026-08-01", amount: -1000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
                 // Personal / shared pool (0 AA)
                 { date: "2026-05-01", amount: 9000, paid_by: "PY", paid_for: "PY", is_reviewed: true, is_dismissed: false },
                 { date: "2026-05-02", amount: 8000, paid_by: "Kigo", paid_for: "Kigo", is_reviewed: true, is_dismissed: false },
@@ -382,44 +384,103 @@ describe("AA settlement 2026-04-01 cutover helpers", () => {
                 { date: "2026-06-02", amount: 5000, paid_by: "Kigo", paid_for: "PY", is_reviewed: false, is_dismissed: false },
             ],
             [
-                // Pre-April settlement (excluded)
+                { settlement_date: "2025-11-10", amount: 30000, payer: "PY", payee: "Kigo" },
                 { settlement_date: "2026-03-19", amount: 50000, payer: "PY", payee: "Kigo" },
-                // Post-April settlement (included)
                 { settlement_date: "2026-04-01", amount: 10000, payer: "PY", payee: "Kigo" },
             ]
         );
 
-        // py_credit = 2000*0.5 + 3980 = 4980
-        // py_debit  = 46000*0.5 + 6000 = 29000
-        // base_balance = 4980 - 29000 = -24020
-        // settled_by_py = 10000 -> net_balance = -14020
-        assert.equal(result.cutover_date, "2026-04-01");
-        assert.equal(result.py_credit, 4980);
-        assert.equal(result.py_debit, 29000);
-        assert.equal(result.base_balance, -24020);
-        assert.equal(result.settled_total, 10000);
-        assert.equal(result.net_balance, -14020);
-        assert.equal(result.abs_balance, 14020);
-        assert.equal(result.summary, "PY 應給付 Kigo");
+        // py_credit = 50000*0.5 + 2000*0.5 + 3980 + (-1000)*0.5 = 25000 + 1000 + 3980 - 500 = 29480
+        // py_debit  = 10000*0.5 + 46000*0.5 + 6000 = 5000 + 23000 + 6000 = 34000
+        // base_balance = 29480 - 34000 = -4520
+        // settled_by_py = 30000 + 50000 + 10000 = 90000 -> net_balance = 85480
+        assert.equal(result.cutover_date, null);
+        assert.equal(result.py_credit, 29480);
+        assert.equal(result.py_debit, 34000);
+        assert.equal(result.base_balance, -4520);
+        assert.equal(result.settled_total, 90000);
+        assert.equal(result.net_balance, 85480);
+        assert.equal(result.abs_balance, 85480);
+        assert.equal(result.summary, "Kigo 應給付 PY");
         assert.equal(result.balance_status, "待結算");
     });
 
-    it("handles empty inputs, balanced zero state, refunds, and English localization", () => {
+    it("still supports an explicit optional startDate range filter", () => {
+        const result = computeSplitSettlementMetrics(
+            [
+                { date: "2026-03-31", amount: 10000, paid_by: "Kigo", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+                { date: "2026-04-01", amount: 2000, paid_by: "PY", paid_for: "Both", is_reviewed: true, is_dismissed: false },
+            ],
+            [
+                { settlement_date: "2026-03-19", amount: 50000, payer: "PY", payee: "Kigo" },
+                { settlement_date: "2026-04-01", amount: 1000, payer: "Kigo", payee: "PY" },
+            ],
+            { startDate: "2026-04-01" }
+        );
+        assert.equal(result.cutover_date, "2026-04-01");
+        assert.equal(result.py_credit, 1000);
+        assert.equal(result.py_debit, 0);
+        assert.equal(result.net_balance, 0);
+        assert.equal(result.balance_status, "已結清");
+    });
+
+    it("handles empty inputs, balanced zero state, and English localization", () => {
         const empty = computeSplitSettlementMetrics([], [], { lang: "en" });
         assert.equal(empty.net_balance, 0);
         assert.equal(empty.abs_balance, 0);
         assert.equal(empty.summary, "Balanced (No Debt)");
         assert.equal(empty.balance_status, "Settled");
-        assert.equal(empty.cutover_date, "2026-04-01");
+        assert.equal(empty.cutover_date, null);
 
         const payload = buildSettlementSummaryPayload(
             { py_credit: 5000, py_debit: 2000, settled_by_py: 0, settled_by_kigo: 1000 },
-            { startDate: "2026-04-01", lang: "en" }
+            { lang: "en" }
         );
+        assert.equal(payload.cutover_date, null);
         assert.equal(payload.base_balance, 3000);
         assert.equal(payload.net_balance, 2000);
         assert.equal(payload.abs_balance, 2000);
         assert.equal(payload.summary, "Kigo owes PY");
         assert.equal(payload.balance_status, "Pending");
+    });
+});
+
+describe("resolveSettlementHistoryView", () => {
+    const sampleHistory = [
+        { id: "s1", settlement_date: "2026-03-19", amount: 50000, payer: "PY", payee: "Kigo", project_label: "all", goal_id: null },
+        { id: "s2", settlement_date: "2026-01-12", amount: 30000, payer: "PY", payee: "Kigo", project_label: "all", goal_id: null },
+        { id: "s3", settlement_date: "2026-05-01", amount: 12000, payer: "Kigo", payee: "PY", project_label: "all", goal_id: "goal-trip" },
+    ];
+
+    it("returns full history on the 'all' tab without scoped toggle", () => {
+        const view = resolveSettlementHistoryView(sampleHistory, "all");
+        assert.equal(view.isScopedTab, false);
+        assert.equal(view.allItems.length, 3);
+        assert.equal(view.allLedgerItems.length, 2);
+        assert.equal(view.defaultScope, "all");
+    });
+
+    it("defaults to all-ledger settlements on a non-'all' tab when tab has no dedicated settlements", () => {
+        const view = resolveSettlementHistoryView(sampleHistory, "general");
+        assert.equal(view.isScopedTab, true);
+        assert.deepEqual(view.scopedItems, []);
+        assert.deepEqual(view.allLedgerItems.map((s) => s.id), ["s1", "s2"]);
+        assert.equal(view.defaultScope, "all");
+    });
+
+    it("defaults to tab-scoped settlements when a goal tab has matching records", () => {
+        const view = resolveSettlementHistoryView(sampleHistory, "goal-trip");
+        assert.equal(view.isScopedTab, true);
+        assert.deepEqual(view.scopedItems.map((s) => s.id), ["s3"]);
+        assert.deepEqual(view.allLedgerItems.map((s) => s.id), ["s1", "s2"]);
+        assert.equal(view.defaultScope, "tab");
+    });
+
+    it("handles empty history edge case gracefully", () => {
+        const view = resolveSettlementHistoryView([], "general");
+        assert.equal(view.isScopedTab, true);
+        assert.deepEqual(view.scopedItems, []);
+        assert.deepEqual(view.allLedgerItems, []);
+        assert.equal(view.defaultScope, "tab");
     });
 });

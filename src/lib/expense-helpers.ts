@@ -126,6 +126,7 @@ const PARSER_LABELS: Record<string, string> = {
     sinopac_bank_stmt: "永豐銀行綜合月對帳單",
     sinopac_autodebit: "永豐銀行代扣繳結果通知",
     hsbc_cc_instant: "滙豐信用卡即時通知",
+    hsbc_cc_local: "滙豐信用卡月結單（本機 PDF）",
     hsbc_stmt: "滙豐銀行綜合對帳單",
     taishin_cc_stmt: "台新信用卡月結帳單",
     taishin_bank_stmt: "台新銀行綜合對帳單",
@@ -158,8 +159,8 @@ function buildAnomalyActionHint(parserId: string, status: IngestionAnomalyStatus
             if (parserId === "dbs_cc_stmt") {
                 return "請檢查本機 Keychain（dbs_cc 密碼）後執行 --reprocess-failed";
             }
-            if (parserId === "hsbc_stmt") {
-                return "請檢查本機 Keychain（hsbc_stmt 密碼）後執行 --reprocess-failed";
+            if (parserId === "hsbc_stmt" || parserId === "hsbc_cc_local") {
+                return "請檢查本機 Keychain（hsbc_stmt / id_upper 密碼）後執行 --reprocess-failed";
             }
             return "請檢查本機 Keychain（id_upper 密碼）後執行 --reprocess-failed";
         case "checksum_mismatch":
@@ -181,7 +182,10 @@ function buildAnomalyActionHint(parserId: string, status: IngestionAnomalyStatus
         case "failed":
         default:
             if (parserId === "fubon_cc_local") {
-                return "本機資料夾 PDF 格式無法識別，請確認為台北富邦信用卡帳單後重試";
+                return "本機資料夾 PDF 格式無法識別，請確認為台北富邦或滙豐信用卡帳單後重試";
+            }
+            if (parserId === "hsbc_cc_local") {
+                return "本機資料夾滙豐信用卡 PDF 解析失敗，請確認格式後執行 --reprocess-failed 重試";
             }
             return "解析或處理失敗，請查看本機管線日誌並執行 --reprocess-failed 重試";
     }
@@ -360,17 +364,15 @@ export function getClassificationMethodHint(
     return null;
 }
 
-export const AA_SETTLEMENT_CUTOVER_DATE = "2026-04-01";
-
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-export function resolveSettlementStartDate(startDate?: string | null): string {
+export function resolveSettlementStartDate(startDate?: string | null): string | null {
     if (startDate === undefined || startDate === null) {
-        return AA_SETTLEMENT_CUTOVER_DATE;
+        return null;
     }
     const trimmed = String(startDate).trim();
     if (!trimmed) {
-        return AA_SETTLEMENT_CUTOVER_DATE;
+        return null;
     }
     if (!ISO_DATE_RE.test(trimmed)) {
         throw new Error(`無效起始日期: ${trimmed}`);
@@ -394,7 +396,7 @@ export interface SplitSettlementSummaryPayload {
     summary: string;
     balance_status: string;
     abs_balance: number;
-    cutover_date: string;
+    cutover_date: string | null;
 }
 
 export function buildSettlementSummaryPayload(
@@ -470,7 +472,7 @@ export function computeSplitSettlementMetrics(
 
     for (const exp of expenses) {
         if (exp.is_reviewed === false || exp.is_dismissed === true) continue;
-        if (exp.date < startDate) continue;
+        if (startDate && exp.date < startDate) continue;
         if (endDate && exp.date > endDate) continue;
 
         const amount = Number(exp.amount) || 0;
@@ -490,7 +492,7 @@ export function computeSplitSettlementMetrics(
     let settledByKigo = 0;
 
     for (const s of settlements) {
-        if (s.settlement_date < startDate) continue;
+        if (startDate && s.settlement_date < startDate) continue;
         if (endDate && s.settlement_date > endDate) continue;
 
         const payer = String(s.payer).toUpperCase();
@@ -508,4 +510,60 @@ export function computeSplitSettlementMetrics(
         },
         { startDate, lang: options?.lang }
     );
+}
+
+export interface SettlementHistoryRecord {
+    id: string;
+    settlement_date: string;
+    amount: number;
+    payer: string;
+    payee: string;
+    project_label?: string | null;
+    goal_id?: string | null;
+    notes?: string | null;
+}
+
+export interface SettlementHistoryView<T extends SettlementHistoryRecord> {
+    isScopedTab: boolean;
+    scopedItems: T[];
+    allLedgerItems: T[];
+    allItems: T[];
+    defaultScope: "tab" | "all";
+}
+
+export function resolveSettlementHistoryView<T extends SettlementHistoryRecord>(
+    history: T[] | null | undefined,
+    activeTab?: string | null
+): SettlementHistoryView<T> {
+    const items = Array.isArray(history) ? history : [];
+    const tab = (activeTab || "all").trim() || "all";
+    const allLedgerItems = items.filter(
+        (item) => !item.goal_id && (!item.project_label || item.project_label === "all")
+    );
+
+    if (tab === "all") {
+        return {
+            isScopedTab: false,
+            scopedItems: items,
+            allLedgerItems,
+            allItems: items,
+            defaultScope: "all",
+        };
+    }
+
+    const scopedItems =
+        tab === "general"
+            ? items.filter((item) => !item.goal_id && item.project_label === "general")
+            : items.filter((item) => item.goal_id === tab);
+
+    const defaultScope: "tab" | "all" =
+        scopedItems.length > 0 ? "tab" : allLedgerItems.length > 0 ? "all" : "tab";
+
+    return {
+        isScopedTab: true,
+        scopedItems,
+        allLedgerItems,
+        allItems: items,
+        defaultScope,
+    };
 }

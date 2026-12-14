@@ -609,6 +609,7 @@ export function ExpenseModals({
             {showHistoryModal && (
                 <SettlementHistoryModal
                     history={settlementHistory}
+                    activeTab={activeTab}
                     onClose={() => setShowHistoryModal(false)}
                     onDelete={handleDeleteSettlement}
                     onEdit={(item) => {
