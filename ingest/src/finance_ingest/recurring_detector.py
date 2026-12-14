@@ -30,6 +30,7 @@ SOURCE_LABELS: dict[str, str] = {
     "sinopac_cc_instant": "永豐信用卡",
     "taishin_cc_stmt": "台新信用卡",
     "hsbc_cc_instant": "滙豐信用卡",
+    "hsbc_cc_local": "滙豐信用卡",
     "hsbc_stmt": "滙豐銀行",
     "dbs_cc_stmt": "星展信用卡",
     "cathay_cc_stmt": "國泰世華信用卡",

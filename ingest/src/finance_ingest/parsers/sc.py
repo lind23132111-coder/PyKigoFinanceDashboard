@@ -94,10 +94,10 @@ def _parse_sc_real_type3_bank_stmt(text: str, *, owner: Literal["Kigo", "PY"]) -
 
     open_re = re.compile(r"^\s*(\d{4}/\d{2}/\d{2})\s+([\d,]+\.\d{2})\s*$")
     tx_re = re.compile(
-        r"^\s*([0-9*●]+(\d{4}))\s+([\d,]+\.\d{2})\s+TWD\s+(\d{4}/\d{2}/\d{2})(?:\s+([A-Z]{2,6}))?\s+([\d,]+\.\d{2})\s*$"
+        r"^\s*([0-9*●]+(\d{4}))\s+(-?[\d,]+\.\d{2})\s+TWD\s+(\d{4}/\d{2}/\d{2})(?:\s+([A-Z]{2,6}))?\s+(-?[\d,]+\.\d{2})\s*$"
     )
     summary_re = re.compile(
-        r"^\s*(\d{4}/\d{2}/\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$"
+        r"^\s*(\d{4}/\d{2}/\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})\s*$"
     )
 
     lines = text.splitlines()
@@ -149,6 +149,21 @@ def _parse_sc_real_type3_bank_stmt(text: str, *, owner: Literal["Kigo", "PY"]) -
 
         if is_out:
             total_out += amt
+            if amt < 0:
+                # Cancel out failed-transfer + immediate same-day reversal pair so no bogus debit/credit is emitted
+                matched_idx = next(
+                    (
+                        i
+                        for i in range(len(outflows) - 1, -1, -1)
+                        if outflows[i].date == tx_date
+                        and outflows[i].account_or_card_last4 == last4
+                        and outflows[i].amount == -amt
+                    ),
+                    None,
+                )
+                if matched_idx is not None:
+                    outflows.pop(matched_idx)
+                    continue
             desc = f"渣打活存支出 ({tag})" if tag else "渣打活存支出"
             outflows.append(
                 ParsedTransaction(

@@ -10,8 +10,10 @@ from bs4 import BeautifulSoup
 
 from finance_ingest.parsers.base import (
     AccountChecksum,
+    DEFAULT_INSTALLMENT_RE,
     ParsedTransaction,
     StatementResult,
+    extract_statement_period,
     log_layout_mismatch,
     make_checksum,
     parse_decimal_amount,
@@ -20,7 +22,23 @@ from finance_ingest.parsers.base import (
 
 logger = logging.getLogger("finance_ingest.parsers")
 
-SKIP_HSBC_LINE_RE = re.compile(r"(前期未繳|上期應繳|本期已繳|自動扣繳|繳款入帳|轉帳繳款|未到期分期)")
+SKIP_HSBC_LINE_RE = re.compile(
+    r"(前期未繳|上期應繳|本期已繳|自動扣繳|繳款入帳|轉帳繳款|未到期分期|感謝您的繳款|最低應繳|繳款截止)"
+)
+_HSBC_BRAND_RE = re.compile(r"(滙豐|匯豐|HSBC)", re.IGNORECASE)
+_HSBC_CC_HINT_RE = re.compile(
+    r"(信用卡|旅人|現金回饋御璽|匯鑽|本期新增|消費明細|帳單明細|Total\s+New\s+Charges|Credit\s+Card)",
+    re.IGNORECASE,
+)
+_HSBC_CC_CARD_LAST4_RE = re.compile(r"(?:卡號末四碼|末四碼|(?:\d{4}[X*●-]{4,12}))[:：\s-]*(\d{4})")
+_HSBC_CC_TOTAL_RE = re.compile(
+    r"(?:本期新增消費(?:總額|金額|合計)?|本期新增款項(?:合計)?|本期消費(?:合計|總計|總額)|本期一般消費|Total\s+New\s+Charges)[^\d\-\(\n]*(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))",
+    re.IGNORECASE,
+)
+_HSBC_CC_ROW_RE = re.compile(
+    r"^\s*(\d{1,4}[/-]\d{1,2}[/-]\d{1,4})\s+(\d{1,4}[/-]\d{1,2}[/-]\d{1,4})\s+(.+?)\s+(?:(?:NT\$|TWD)\s*)?(-?[\d,]+(?:\.\d+)?|\([\d,]+(?:\.\d+)?\))(?:\s*(CR))?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _html_to_text(html: str) -> str:
@@ -111,6 +129,107 @@ def parse_hsbc_cc_instant_html(html: str, *, owner: Literal["Kigo", "PY"]) -> St
 def _parse_ddmmyyyy(raw: str) -> str:
     dd, mm, yyyy = raw.split("/")
     return parse_roc_or_ad_date(f"{yyyy}/{mm}/{dd}")
+
+
+def _parse_hsbc_any_date(raw: str) -> str:
+    """Parse YYYY/MM/DD, ROC/MM/DD, or DD/MM/YYYY date strings."""
+    cleaned = raw.strip().replace("-", "/")
+    parts = cleaned.split("/")
+    if len(parts) == 3 and len(parts[2]) == 4 and len(parts[0]) <= 2:
+        return _parse_ddmmyyyy(cleaned)
+    return parse_roc_or_ad_date(cleaned)
+
+
+def is_hsbc_cc_pdf_text(text: str) -> bool:
+    """Return True if decrypted PDF text matches HSBC Taiwan credit card statement layout."""
+    if not text:
+        return False
+    if not (_HSBC_BRAND_RE.search(text) and _HSBC_CC_HINT_RE.search(text)):
+        return False
+    # Exclude pure deposit-only HSBC banking statements (which list card balance summary without CC detail)
+    if "新臺幣活期存款" in text and "承前結餘" in text:
+        has_cc_detail = bool(re.search(r"(消費日|入帳日|本期新增|Credit\s+Card\s+Statement)", text, re.IGNORECASE))
+        if not has_cc_detail:
+            return False
+    return True
+
+
+def parse_hsbc_cc_local_text(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult:
+    """Parse locally downloaded HSBC Taiwan credit card monthly statement PDF text + verify checksum."""
+    period = extract_statement_period(text)
+    if not period:
+        m_ddmm = re.search(r"(?:帳單結帳日|對帳單日期|Statement\s+Date)\s*[:：]?\s*(\d{2})/(\d{2})/(\d{4})", text, re.IGNORECASE)
+        if m_ddmm:
+            period = f"{m_ddmm.group(3)}-{m_ddmm.group(2)}"
+
+    expected_cc: Decimal | None = None
+    m_tot = _HSBC_CC_TOTAL_RE.search(text)
+    if m_tot:
+        expected_cc = parse_decimal_amount(m_tot.group(1))
+
+    txs: list[ParsedTransaction] = []
+    in_unbilled = False
+    current_last4: str | None = None
+
+    for line in text.splitlines():
+        if "未到期分期" in line:
+            in_unbilled = True
+            continue
+        if in_unbilled:
+            continue
+
+        m_row = _HSBC_CC_ROW_RE.match(line)
+        if not m_row:
+            m_l4 = _HSBC_CC_CARD_LAST4_RE.search(line)
+            if m_l4:
+                current_last4 = m_l4.group(1)
+            continue
+
+        if SKIP_HSBC_LINE_RE.search(line):
+            continue
+
+        try:
+            tx_date = _parse_hsbc_any_date(m_row.group(1))
+            post_date = _parse_hsbc_any_date(m_row.group(2))
+            store = re.sub(r"\s+", " ", m_row.group(3)).strip()
+            amount = parse_decimal_amount(m_row.group(4))
+            if m_row.group(5) and amount > 0:
+                amount = -amount
+        except ValueError:
+            continue
+
+        if amount == 0:
+            continue
+        inst_m = DEFAULT_INSTALLMENT_RE.search(store)
+        txs.append(
+            ParsedTransaction(
+                date=tx_date,
+                posting_date=post_date,
+                store_name=store,
+                amount=amount,
+                currency="TWD",
+                source_type="cc_stmt",
+                bank="滙豐銀行",
+                account_or_card_last4=current_last4,
+                raw_flags={"is_installment": inst_m.group(1).replace(" ", "") if inst_m else None},
+            )
+        )
+
+    checksums: list[AccountChecksum] = []
+    if expected_cc is not None:
+        computed_cc = sum((t.amount for t in txs), Decimal("0"))
+        checksums.append(make_checksum("滙豐信用卡本期新增", "TWD", expected_cc, computed_cc))
+
+    if not checksums or (not txs and expected_cc != Decimal("0")):
+        log_layout_mismatch("hsbc_cc_local", text, len(txs), len(checksums))
+
+    return StatementResult(
+        parser_id="hsbc_cc_local",
+        owner=owner,
+        statement_period=period,
+        transactions=txs,
+        checksums=checksums,
+    )
 
 
 def _parse_hsbc_real_banking_stmt(text: str, *, owner: Literal["Kigo", "PY"]) -> StatementResult | None:

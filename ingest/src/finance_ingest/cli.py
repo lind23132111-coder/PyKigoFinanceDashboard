@@ -54,7 +54,12 @@ from finance_ingest.parsers.ctbc import (
 )
 from finance_ingest.parsers.dbs import parse_dbs_cc_stmt_text
 from finance_ingest.parsers.fubon import is_fubon_cc_pdf_text, parse_fubon_cc_stmt_text
-from finance_ingest.parsers.hsbc import parse_hsbc_cc_instant_html, parse_hsbc_stmt_text
+from finance_ingest.parsers.hsbc import (
+    is_hsbc_cc_pdf_text,
+    parse_hsbc_cc_instant_html,
+    parse_hsbc_cc_local_text,
+    parse_hsbc_stmt_text,
+)
 from finance_ingest.parsers.landbank import parse_landbank_bank_stmt_text
 from finance_ingest.parsers.mof_einvoice import parse_mof_einvoice_bytes
 from finance_ingest.parsers.sc import (
@@ -148,6 +153,7 @@ PARSER_SOURCE_TYPE = {
     "cathay_cc_stmt": "cc_stmt",
     "sc_cc_stmt": "cc_stmt",
     "fubon_cc_local": "cc_stmt",
+    "hsbc_cc_local": "cc_stmt",
     "sinopac_bank_stmt": "bank_stmt",
     "sc_bank_stmt": "bank_stmt",
     "taishin_bank_stmt": "bank_stmt",
@@ -569,7 +575,7 @@ def _ingest_parsed_result(
     health["sources_processed"] += 1
     health["expenses_inserted"] += ins
     health["expenses_reconciled"] += rec
-    stmt_inserted = (parser_id.endswith("_stmt") or parser_id == "fubon_cc_local") and ins > 0
+    stmt_inserted = parser_id.endswith(("_stmt", "_local")) and ins > 0
     refreshed = repo.get_existing_expenses(since_date="2025-01-01")
     return "processed", False, stmt_inserted, refreshed
 
@@ -755,6 +761,42 @@ def _run_gmail_for_owner(
     return had_auth_error, had_partial_failure, had_stmt_insert, existing
 
 
+def _extract_local_pdf_text(pdf_bytes: bytes, owner_cfg: OwnerConfig) -> str:
+    """Decrypt a local inbox PDF in memory trying id_upper, hsbc_stmt Keychain secrets, then unencrypted."""
+    candidate_keys = [k for k in ("id_upper", "hsbc_stmt") if owner_cfg.keychain_keys.get(k)]
+    if not candidate_keys:
+        # Allow unencrypted PDFs when no keychain slots are configured, otherwise raise KeychainNotFoundError
+        try:
+            return extract_pdf_text_in_memory(pdf_bytes, password=None)
+        except InvalidPdfPasswordError as exc:
+            raise KeychainNotFoundError(f"No keychain key mapping for {owner_cfg.owner} local PDF") from exc
+
+    last_pwd_err: Exception | None = None
+    missing_err: KeychainNotFoundError | None = None
+    tried_pwds: set[str] = set()
+    for key_slot in candidate_keys:
+        kc_key = owner_cfg.keychain_keys[key_slot]
+        try:
+            pwd = get_secret(kc_key)
+        except KeychainNotFoundError as exc:
+            missing_err = exc
+            continue
+        if pwd in tried_pwds:
+            continue
+        tried_pwds.add(pwd)
+        try:
+            return extract_pdf_text_in_memory(pdf_bytes, password=pwd)
+        except InvalidPdfPasswordError as exc:
+            last_pwd_err = exc
+            continue
+
+    if last_pwd_err is not None and tried_pwds:
+        raise last_pwd_err
+    if missing_err is not None:
+        raise missing_err
+    raise InvalidPdfPasswordError("Failed to decrypt local PDF with configured Keychain secrets")
+
+
 def _run_local_folder_for_owner(
     *,
     owner_cfg: OwnerConfig,
@@ -772,7 +814,7 @@ def _run_local_folder_for_owner(
     gemini_key: str | None,
     health: dict[str, Any],
 ) -> tuple[bool, bool, list[ExistingExpense]]:
-    """Scan local_inbox_dir for Fubon PDFs with SHA-256 deduplication and zero-LLM unknown rejection."""
+    """Scan local_inbox_dir for Fubon/HSBC CC PDFs with SHA-256 deduplication and zero-LLM unknown rejection."""
     had_partial_failure = False
     had_stmt_insert = False
 
@@ -785,7 +827,7 @@ def _run_local_folder_for_owner(
             had_partial_failure = True
             health["failures"].append({
                 "owner": owner_cfg.owner,
-                "parser_id": "fubon_cc_local",
+                "parser_id": str(scoped_source.get("parser_id") or "fubon_cc_local"),
                 "error": "local_inbox_dir does not exist",
             })
         return had_partial_failure, had_stmt_insert, existing
@@ -812,13 +854,14 @@ def _run_local_folder_for_owner(
             if prev_status in RETRYABLE_FAILED_STATUSES and not args.reprocess_failed:
                 continue
 
+        default_parser_id = "hsbc_cc_local" if "hsbc" in filename.lower() else "fubon_cc_local"
         src_base: dict[str, Any] = {
             "channel": "local_folder",
             "owner": owner_cfg.owner,
             "external_id": filename,
             "attachment_index": 0,
             "content_hash": None,
-            "parser_id": "fubon_cc_local",
+            "parser_id": default_parser_id,
             "source_date": None,
             "subject_or_filename": filename[:160],
         }
@@ -837,21 +880,22 @@ def _run_local_folder_for_owner(
                     repo.ingest_source_batch({**src_base, "status": "skipped_duplicate"}, [], [])
                 continue
 
-            kc_key = owner_cfg.keychain_keys.get("id_upper")
-            if not kc_key:
-                raise KeychainNotFoundError(f"No keychain key mapping for {owner_cfg.owner}.id_upper")
-            pwd = get_secret(kc_key)
-            pdf_text = extract_pdf_text_in_memory(pdf_bytes, password=pwd)
+            pdf_text = _extract_local_pdf_text(pdf_bytes, owner_cfg)
 
-            if not is_fubon_cc_pdf_text(pdf_text):
+            if is_fubon_cc_pdf_text(pdf_text):
+                src_base["parser_id"] = "fubon_cc_local"
+                parsed = parse_fubon_cc_stmt_text(pdf_text, owner=owner_cfg.owner)  # type: ignore[arg-type]
+            elif is_hsbc_cc_pdf_text(pdf_text):
+                src_base["parser_id"] = "hsbc_cc_local"
+                parsed = parse_hsbc_cc_local_text(pdf_text, owner=owner_cfg.owner)  # type: ignore[arg-type]
+            else:
                 had_partial_failure = True
                 err_msg = "Unknown local PDF format (never sent to LLM)"
-                health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": err_msg})
+                health["failures"].append({"owner": owner_cfg.owner, "parser_id": src_base["parser_id"], "error": err_msg})
                 if not args.dry_run:
                     repo.ingest_source_batch({**src_base, "status": "failed", "error_message": err_msg}, [], [])
                 continue
 
-            parsed = parse_fubon_cc_stmt_text(pdf_text, owner=owner_cfg.owner)  # type: ignore[arg-type]
             status_out, partial, stmt_ins, existing = _ingest_parsed_result(
                 parsed=parsed,
                 src_base=src_base,
@@ -885,13 +929,13 @@ def _run_local_folder_for_owner(
             break
         except (KeychainNotFoundError, InvalidPdfPasswordError) as exc:
             had_partial_failure = True
-            health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": str(exc)})
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": src_base["parser_id"], "error": str(exc)})
             if not args.dry_run:
                 repo.ingest_source_batch({**src_base, "status": "needs_password", "error_message": str(exc)[:200]}, [], [])
-                notify_macos("Finance Ingest 需補密碼", f"{owner_cfg.owner} fubon_cc_local 解密失敗")
+                notify_macos("Finance Ingest 需補密碼", f"{owner_cfg.owner} {src_base['parser_id']} 解密失敗")
         except Exception as exc:
             had_partial_failure = True
-            health["failures"].append({"owner": owner_cfg.owner, "parser_id": "fubon_cc_local", "error": str(exc)})
+            health["failures"].append({"owner": owner_cfg.owner, "parser_id": src_base["parser_id"], "error": str(exc)})
             if not args.dry_run:
                 repo.ingest_source_batch({**src_base, "status": "failed", "error_message": str(exc)[:200]}, [], [])
 

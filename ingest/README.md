@@ -65,7 +65,7 @@ Keychain keys under service `com.kigochen.finance-ingest`:
 ### Channel 2: `local_folder`
 - Scans `local_inbox_dir` (e.g. `~/Library/Mobile Documents/com~apple~CloudDocs/Finance-Inbox/{Kigo,PY}/`) for `.pdf` / `.PDF` (APFS case-insensitive).
 - Computes SHA-256 `content_hash` and skips duplicates already `processed`/`skipped_transfer` (`skipped_duplicate`), while never falsely skipping `needs_password`/`checksum_mismatch` rows on `--reprocess-failed`.
-- Decrypts in memory with `{owner}_id_upper`, validates `is_fubon_cc_pdf_text()`, and parses via `fubon_cc_local`. Unknown PDF formats fail immediately (`Unknown local PDF format (never sent to LLM)`) without calling Gemini.
+- Decrypts in memory trying `{owner}_id_upper`, `{owner}_hsbc_stmt`, or unencrypted PDFs; validates `is_fubon_cc_pdf_text()` (`fubon_cc_local`) or `is_hsbc_cc_pdf_text()` (`hsbc_cc_local`) with balance checksum verification. Unknown PDF formats fail immediately (`Unknown local PDF format (never sent to LLM)`) without calling Gemini.
 
 ### Channel 3: `recurring`
 - Evaluates enabled `recurring_rules` (`amount > 0`) in `config/rules.yaml` up to today's date (clamping `day_of_month` for shorter months).
