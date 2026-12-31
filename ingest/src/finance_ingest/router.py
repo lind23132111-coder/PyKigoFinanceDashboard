@@ -71,6 +71,15 @@ def route_gmail_message(sender: str, subject: str, attachment_names: list[str]) 
         if re.search(r"(網路刷卡消費通知|大筆消費通知|匯豐卡消費通知)", subj):
             return "hsbc_cc_instant"
         return "excluded_list"
+    if "cards@estatements.hsbc.com.tw" in s_from and (
+        "信用卡帳單" in subj
+        or "電子帳單" in subj
+        or "月結單" in subj
+        or "對帳單" in subj
+        or "Statement" in subj
+        or has_pdf
+    ):
+        return "hsbc_cc_stmt"
     if "hsbc@notification.hsbc.com.tw" in s_from and ("電子對帳單" in subj or "Statement" in subj):
         return "hsbc_stmt"
 

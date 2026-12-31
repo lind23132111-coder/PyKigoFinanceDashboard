@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import io
 import logging
 import re
-from typing import Literal
+from typing import Any, Callable, Literal
 from bs4 import BeautifulSoup
+import pdfplumber
+from pypdf import PdfReader
 
+from finance_ingest.keychain import InvalidPdfPasswordError
 from finance_ingest.parsers.base import (
     AccountChecksum,
     DEFAULT_INSTALLMENT_RE,
@@ -19,6 +23,7 @@ from finance_ingest.parsers.base import (
     parse_decimal_amount,
     parse_roc_or_ad_date,
 )
+from finance_ingest.parsers.hsbc_ocr import OcrTextBox, run_macos_vision_ocr_in_memory
 
 logger = logging.getLogger("finance_ingest.parsers")
 
@@ -473,3 +478,282 @@ def parse_hsbc_stmt_text(text: str, *, owner: Literal["Kigo", "PY"]) -> Statemen
         transactions=all_txs,
         checksums=checksums,
     )
+
+
+_HSBC_CC_PAYMENT_SKIP_RE = re.compile(
+    r"(自動扣款|繳款|網銀繳|轉帳繳|ATM繳|超商繳|臨櫃繳|銀行扣款|付款|AUTO\s*PAY|PAYMENT)",
+    re.IGNORECASE,
+)
+_HSBC_CC_FX_RE = re.compile(r"(?:[A-Z]{3}\s+)?([A-Z]{3})\s*(-?[\d,]+(?:\.\d+)?)")
+_HSBC_CC_OCR_CARD_RE = re.compile(r"卡號[：:\s]*\d{4,6}[*X●\s]+(\d{4})")
+
+
+def _resolve_hsbc_mmdd(mmdd: str, stmt_ym: str) -> str:
+    sy, sm = map(int, stmt_ym.split("-"))
+    m, d = map(int, mmdd.split("/"))
+    y = sy - 1 if (sm == 1 and m == 12) else sy
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+def _clean_hsbc_ocr_merchant(raw: str) -> str:
+    s = re.sub(r"\s+", " ", raw or "").strip()
+    s = re.sub(r"^A\s*P\s*E\s*", "APE ", s)
+    s = re.sub(r"^APE(?=\S)", "APE ", s)
+    s = re.sub(r"T\s*AI\s*P\s*EI\s*TW\s*N?", "TAIPEI TW", s)
+    s = re.sub(r"T\s*ai\s*pe\s*i\s*TW\s*N?", "Taipei TW", s)
+    return s.strip()
+
+
+def _parse_hsbc_fx_raw(fx_raw: str) -> dict[str, Any] | None:
+    cleaned = (fx_raw or "").strip()
+    if not cleaned:
+        return None
+    m = _HSBC_CC_FX_RE.search(cleaned)
+    if not m:
+        return None
+    try:
+        val = float(Decimal(m.group(2).replace(",", "")))
+    except Exception:
+        return None
+    return {"currency": m.group(1).upper(), "amount": val, "raw": cleaned}
+
+
+def parse_hsbc_cc_stmt_structured(
+    *,
+    rows: list[dict[str, Any]],
+    ocr_boxes: list[OcrTextBox],
+    stmt_ym: str | None,
+    prev_bal: Decimal | None,
+    printed_bill_due: Decimal | None,
+    card_last4: str | None,
+    owner: Literal["Kigo", "PY"],
+    parser_id: str = "hsbc_cc_stmt",
+) -> StatementResult:
+    """Build StatementResult from structured HSBC CC statement rows + aligned OCR merchant boxes."""
+    resolved_last4 = card_last4
+    if not resolved_last4:
+        for b in ocr_boxes:
+            m_card = _HSBC_CC_OCR_CARD_RE.search(b.text)
+            if m_card:
+                resolved_last4 = m_card.group(1)
+                break
+
+    txs: list[ParsedTransaction] = []
+    all_rows_sum = Decimal("0")
+
+    for row in rows:
+        amt = parse_decimal_amount(row["amount"])
+        all_rows_sum += amt
+        page = int(row["page"])
+        y_mid = float(row["y_mid"])
+        section = str(row.get("section") or "charge")
+        fx_raw = str(row.get("fx_raw") or "").strip()
+
+        cand_boxes = [
+            b
+            for b in ocr_boxes
+            if b.page == page
+            and -7.5 <= (b.y_mid - y_mid) <= 3.5
+            and 118.0 <= b.x_left <= 325.0
+            and not re.fullmatch(r"\d{2}/\d{2}\s*\|?", b.text.strip())
+            and not re.fullmatch(r"\*\d{4}", b.text.strip())
+            and "卡號" not in b.text
+        ]
+        if cand_boxes:
+            min_dy = min(abs(b.y_mid - y_mid) for b in cand_boxes)
+            matched_boxes = sorted(
+                (b for b in cand_boxes if abs(b.y_mid - y_mid) <= min_dy + 2.0),
+                key=lambda b: b.x_left,
+            )
+        else:
+            matched_boxes = []
+        merchant = _clean_hsbc_ocr_merchant(" ".join(b.text for b in matched_boxes))
+        ocr_uncertain = False
+
+        if not merchant:
+            ocr_uncertain = True
+            has_card_hdr_below = any(
+                b.page == page and 0.0 < (b.y_mid - y_mid) <= 18.0 and "卡號" in b.text
+                for b in ocr_boxes
+            )
+            if has_card_hdr_below and Decimal("0") < amt <= Decimal("200"):
+                merchant = "國外交易手續費（依版面位置推定）"
+            else:
+                merchant = "滙豐卡消費（OCR 未辨識）"
+
+        # Exclude bill payments in the payment/adjustment block (while keeping non-payment refunds!)
+        if section == "payment_or_adj" and amt < 0:
+            is_payment_kw = bool(_HSBC_CC_PAYMENT_SKIP_RE.search(merchant))
+            is_prev_bal_match = (
+                ocr_uncertain
+                and prev_bal is not None
+                and abs(amt + prev_bal) <= Decimal("1")
+            )
+            if is_payment_kw or is_prev_bal_match:
+                continue
+
+        # Contract: ParsedTransaction.amount != 0 (skip NT$0 foreign transaction fees)
+        if amt == 0:
+            continue
+
+        if stmt_ym:
+            tx_date = _resolve_hsbc_mmdd(str(row["tx_mmdd"]), stmt_ym)
+            post_date = _resolve_hsbc_mmdd(str(row["post_mmdd"]), stmt_ym)
+        else:
+            tx_date = str(row.get("tx_date") or "")
+            post_date = str(row.get("post_date") or "") or None
+            if not tx_date:
+                continue
+
+        fx_original = _parse_hsbc_fx_raw(fx_raw)
+        inst_m = DEFAULT_INSTALLMENT_RE.search(merchant)
+        raw_flags: dict[str, Any] = {}
+        if inst_m:
+            raw_flags["is_installment"] = inst_m.group(1).replace(" ", "")
+        if ocr_uncertain:
+            raw_flags["ocr_uncertain"] = True
+
+        txs.append(
+            ParsedTransaction(
+                date=tx_date,
+                posting_date=post_date,
+                store_name=merchant,
+                amount=amt,
+                currency="TWD",
+                source_type="cc_stmt",
+                bank="滙豐銀行",
+                account_or_card_last4=resolved_last4,
+                fx_original=fx_original,
+                raw_flags=raw_flags,
+            )
+        )
+
+    checksums: list[AccountChecksum] = []
+    if prev_bal is not None and printed_bill_due is not None:
+        computed_due = prev_bal + all_rows_sum
+        checksums.append(
+            make_checksum("滙豐信用卡帳單本期應繳", "TWD", printed_bill_due, computed_due)
+        )
+
+    return StatementResult(
+        parser_id=parser_id,
+        owner=owner,
+        statement_period=stmt_ym,
+        transactions=txs,
+        checksums=checksums,
+    )
+
+
+def parse_hsbc_cc_stmt_pdf_bytes(
+    pdf_bytes: bytes,
+    *,
+    password: str | None,
+    owner: Literal["Kigo", "PY"],
+    ocr_provider: Callable[[bytes, str | None], list[OcrTextBox]] | None = None,
+    parser_id: str = "hsbc_cc_stmt",
+) -> StatementResult:
+    """Parse HSBC Taiwan credit card eStatement PDF strictly in memory (pdfplumber + Vision OCR)."""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if reader.is_encrypted:
+            if reader.decrypt(password or "") == 0:
+                raise InvalidPdfPasswordError("Failed to decrypt HSBC credit card PDF with provided password")
+    except InvalidPdfPasswordError:
+        raise
+    except Exception as exc:
+        raise InvalidPdfPasswordError(f"Unable to open HSBC credit card PDF: {exc}") from exc
+
+    rows: list[dict[str, Any]] = []
+    stmt_ym: str | None = None
+    printed_bill_due: Decimal | None = None
+    prev_bal: Decimal | None = None
+    card_last4: str | None = None
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes), password=password or "") as pdf:
+        if not pdf.pages:
+            return StatementResult(parser_id=parser_id, owner=owner, statement_period=None, transactions=[])
+
+        p1_txt = pdf.pages[0].extract_text(layout=True) or ""
+        m_close = re.search(r"(\d{4}/\d{2}/\d{2})\s+/", p1_txt)
+        if m_close:
+            stmt_ym = m_close.group(1).replace("/", "-")[:7]
+        else:
+            stmt_ym = extract_statement_period(p1_txt)
+
+        m_due_line = re.findall(r":(\d{4})\s+(\d{2})\s+(\d{2}).*?\n\s*(-?[\d,]+)", p1_txt)
+        if m_due_line:
+            printed_bill_due = parse_decimal_amount(m_due_line[0][3])
+            if not stmt_ym:
+                stmt_ym = f"{m_due_line[0][0]}-{m_due_line[0][1]}"
+
+        m_card_p1 = _HSBC_CC_CARD_LAST4_RE.search(p1_txt)
+        if m_card_p1:
+            card_last4 = m_card_p1.group(1)
+
+        past_payment_subtotal = False
+        got_first_subtotal = False
+
+        for p_idx in range(1, len(pdf.pages)):
+            page = pdf.pages[p_idx]
+            words = page.extract_words(use_text_flow=False, keep_blank_chars=False)
+            lines_by_y: list[tuple[float, list[dict[str, Any]]]] = []
+            for w in sorted(words, key=lambda x: (x["top"], x["x0"])):
+                ym = (w["top"] + w["bottom"]) / 2.0
+                if lines_by_y and abs(lines_by_y[-1][0] - ym) <= 3.5:
+                    lines_by_y[-1][1].append(w)
+                else:
+                    lines_by_y.append((ym, [w]))
+
+            for ym, ws in lines_by_y:
+                ws.sort(key=lambda x: x["x0"])
+                joined = " ".join(w["text"] for w in ws)
+
+                if any(k in joined for k in ("EffectiveApril1", "http://www.ba.org.tw")):
+                    break
+
+                if (
+                    len(ws) >= 3
+                    and re.match(r"^\d{2}/\d{2}$", ws[0]["text"])
+                    and re.match(r"^\d{2}/\d{2}$", ws[1]["text"])
+                    and ws[-1]["x0"] > 460
+                    and re.match(r"^-?[\d,]+$", ws[-1]["text"])
+                ):
+                    amt = parse_decimal_amount(ws[-1]["text"])
+                    fx_str = " ".join(w["text"] for w in ws[2:-1]).strip()
+                    rows.append({
+                        "page": p_idx + 1,
+                        "y_mid": round(ym, 1),
+                        "tx_mmdd": ws[0]["text"],
+                        "post_mmdd": ws[1]["text"],
+                        "fx_raw": fx_str,
+                        "amount": amt,
+                        "section": "payment_or_adj" if not past_payment_subtotal else "charge",
+                    })
+                    continue
+
+                if p_idx == 1 and len(ws) == 1 and ws[0]["x0"] > 460 and re.match(r"^-?[\d,]+$", ws[0]["text"]):
+                    val = parse_decimal_amount(ws[0]["text"])
+                    if prev_bal is None and not rows:
+                        prev_bal = val
+                    elif rows and not past_payment_subtotal:
+                        if not got_first_subtotal:
+                            got_first_subtotal = True
+                        else:
+                            past_payment_subtotal = True
+
+    ocr_fn = ocr_provider if ocr_provider is not None else run_macos_vision_ocr_in_memory
+    ocr_boxes = ocr_fn(pdf_bytes, password) if rows else []
+
+    res = parse_hsbc_cc_stmt_structured(
+        rows=rows,
+        ocr_boxes=ocr_boxes,
+        stmt_ym=stmt_ym,
+        prev_bal=prev_bal,
+        printed_bill_due=printed_bill_due,
+        card_last4=card_last4,
+        owner=owner,
+        parser_id=parser_id,
+    )
+    if not res.checksums or (not res.transactions and printed_bill_due not in (None, Decimal("0"))):
+        log_layout_mismatch(parser_id, f"pages={len(rows)}", len(res.transactions), len(res.checksums))
+    return res

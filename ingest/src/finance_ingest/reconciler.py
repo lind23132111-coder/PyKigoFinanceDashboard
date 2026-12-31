@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+import itertools
 import re
 from typing import Any
 from rapidfuzz import fuzz
@@ -235,6 +236,8 @@ def _base_metadata(tx: ParsedTransaction, parser_id: str, period_or_ext: str) ->
         meta["installment"] = tx.raw_flags["is_installment"]
     if tx.raw_flags.get("hsbc_alert_kind"):
         meta["hsbc_alert_kind"] = tx.raw_flags["hsbc_alert_kind"]
+    if tx.raw_flags.get("ocr_uncertain"):
+        meta["ocr_uncertain"] = True
     return {k: v for k, v in meta.items() if v is not None}
 
 
@@ -418,6 +421,73 @@ def _prematch_uber_eats_einvoices(
     return matched
 
 
+def _shared_cjk_stem(a: str, b: str) -> bool:
+    """Return True if two strings share any contiguous 2+ CJK character substring."""
+    a_cjk = "".join(re.findall(r"[\u4e00-\u9fff]", a or ""))
+    b_cjk = "".join(re.findall(r"[\u4e00-\u9fff]", b or ""))
+    if len(a_cjk) < 2 or len(b_cjk) < 2:
+        return False
+    for i in range(len(a_cjk) - 1):
+        if a_cjk[i : i + 2] in b_cjk:
+            return True
+    return False
+
+
+def _prematch_cc_stmt_manual_splits(
+    transactions: list[ParsedTransaction],
+    same_owner: list[ExistingExpense],
+) -> tuple[dict[int, ExistingExpense], set[str]]:
+    """Pre-match 2..3 same-date cc_stmt charges whose exact sum equals one manual ('none') expense."""
+    manual_pool = [
+        e
+        for e in same_owner
+        if e.reconciliation_status == "none"
+        and not e.is_duplicate
+        and not getattr(e, "is_dismissed", False)
+        and e.amount > 0
+    ]
+    if not manual_pool:
+        return {}, set()
+
+    by_date: dict[str, list[int]] = defaultdict(list)
+    for idx, tx in enumerate(transactions):
+        if tx.source_type == "cc_stmt" and tx.amount > 0:
+            by_date[tx.date].append(idx)
+
+    matched_tx_to_manual: dict[int, ExistingExpense] = {}
+    matched_manual_ids: set[str] = set()
+
+    for m_exp in sorted(manual_pool, key=lambda e: -e.amount):
+        day_indices = [
+            i
+            for i in by_date.get(m_exp.date, [])
+            if i not in matched_tx_to_manual and Decimal("0") < transactions[i].amount < m_exp.amount
+        ]
+        if len(day_indices) < 2 or len(day_indices) > 12:
+            continue
+
+        found_combo: tuple[int, ...] | None = None
+        for r in (2, 3):
+            if len(day_indices) < r:
+                continue
+            for combo in itertools.combinations(day_indices, r):
+                if sum((transactions[i].amount for i in combo), Decimal("0")) == m_exp.amount:
+                    if m_exp.amount >= Decimal("5000") or any(
+                        _shared_cjk_stem(transactions[i].store_name, m_exp.store_name) for i in combo
+                    ):
+                        found_combo = combo
+                        break
+            if found_combo is not None:
+                break
+
+        if found_combo is not None:
+            for i in found_combo:
+                matched_tx_to_manual[i] = m_exp
+            matched_manual_ids.add(m_exp.id)
+
+    return matched_tx_to_manual, matched_manual_ids
+
+
 def reconcile_source(
     *,
     parser_id: str,
@@ -450,6 +520,11 @@ def reconcile_source(
         _prematch_uber_eats_einvoices(transactions, same_owner)
         if parser_id == "mof_einvoice" or any(t.source_type == "mof_einvoice" for t in transactions)
         else {}
+    )
+    manual_split_prematched, manual_split_target_ids = (
+        _prematch_cc_stmt_manual_splits(transactions, same_owner)
+        if any(t.source_type == "cc_stmt" for t in transactions)
+        else ({}, set())
     )
 
     for tx_idx, tx in enumerate(transactions):
@@ -636,8 +711,34 @@ def reconcile_source(
             })
             continue
 
-        # Case 2: Credit card monthly statement reconciles BOTH provisional AND invoice_only
+        # Case 2: Credit card monthly statement reconciles provisional, invoice_only, and manual ('none')
         if tx.source_type == "cc_stmt":
+            if tx_idx in manual_split_prematched:
+                target = manual_split_prematched[tx_idx]
+                plan.reconciles.append({
+                    "source_fingerprint": fp,
+                    "source_type": tx.source_type,
+                    "target_expense_id": target.id,
+                    "new_amount": None,
+                    "einvoice_id": None,
+                    "new_status": "reconciled",
+                    "metadata_patch": {
+                        "bank": tx.bank,
+                        "account_or_card_last4": tx.account_or_card_last4,
+                        "statement_period": period_or_ext,
+                        "posting_date": tx.posting_date,
+                        "reconciled_sources": target.metadata.get("reconciled_sources", []) + [
+                            {
+                                "type": "cc_stmt_split",
+                                "parser_id": parser_id,
+                                "store_name": tx.store_name,
+                                "final_amount": float(tx.amount),
+                            }
+                        ],
+                    },
+                })
+                continue
+
             is_fx = bool(tx.fx_original) or tx.currency.upper() != "TWD"
             prov_pool = [e for e in same_owner if e.reconciliation_status == "provisional"]
             inv_pool = [e for e in same_owner if e.reconciliation_status == "invoice_only"]
@@ -647,6 +748,41 @@ def reconcile_source(
                 max_days=5, allow_fx=True, min_similarity=60.0,
                 require_bank=tx.bank, aliases=aliases,
             )
+            # Same-bank provisional fallback when OCR merchant language/spacing differs from instant alert
+            if not hit and tx.bank:
+                prov_exact = [
+                    e
+                    for e in prov_pool
+                    if e.id not in consumed_ids
+                    and e.metadata.get("bank") == tx.bank
+                    and _same_sign(tx.amount, e.amount)
+                    and abs(tx.amount - e.amount) == Decimal("0")
+                    and _date_diff_days(tx.date, e.date) <= 2
+                ]
+                prov_same_day = [e for e in prov_exact if _date_diff_days(tx.date, e.date) == 0]
+                if len(prov_same_day) == 1 and incoming_same_day_counts.get((tx.date, amount_cents), 0) == 1:
+                    hit = (prov_same_day[0], 0.0)
+                elif len(prov_same_day) >= 1 and all(_is_generic_store_name(e.store_name) for e in prov_same_day):
+                    hit = (prov_same_day[0], 0.0)
+                elif len(prov_exact) == 1 and incoming_same_day_counts.get((tx.date, amount_cents), 0) == 1:
+                    hit = (prov_exact[0], 0.0)
+                else:
+                    # Generic placeholder (e.g. 網路刷卡) on same bank within ±2d and <= 1 TWD FX rounding
+                    generic_prov = sorted(
+                        (
+                            e
+                            for e in prov_pool
+                            if e.id not in consumed_ids
+                            and e.metadata.get("bank") == tx.bank
+                            and _is_generic_store_name(e.store_name)
+                            and _same_sign(tx.amount, e.amount)
+                            and abs(tx.amount - e.amount) <= Decimal("1")
+                            and _date_diff_days(tx.date, e.date) <= 2
+                        ),
+                        key=lambda e: (_date_diff_days(tx.date, e.date), abs(tx.amount - e.amount)),
+                    )
+                    if generic_prov:
+                        hit = (generic_prov[0], 0.0)
             if not hit:
                 hit = _find_best_candidate(
                     tx, inv_pool, consumed_ids,
@@ -657,6 +793,37 @@ def reconcile_source(
                 same_day = _find_same_day_unique_candidate(tx, inv_pool, consumed_ids, incoming_same_day_counts)
                 if same_day:
                     hit = (same_day, 0.0)
+            if not hit:
+                inv_cjk = [
+                    e
+                    for e in inv_pool
+                    if e.id not in consumed_ids
+                    and _same_sign(tx.amount, e.amount)
+                    and abs(tx.amount - e.amount) == Decimal("0")
+                    and _date_diff_days(tx.date, e.date) == 0
+                    and _shared_cjk_stem(tx.store_name, e.store_name)
+                ]
+                if len(inv_cjk) == 1:
+                    hit = (inv_cjk[0], 0.0)
+
+            # Single-row manual ('none') exact-amount match within ±1 day (preserves manual amount & name)
+            matched_manual = False
+            if not hit:
+                manual_exact = [
+                    e
+                    for e in same_owner
+                    if e.reconciliation_status == "none"
+                    and not e.is_duplicate
+                    and not getattr(e, "is_dismissed", False)
+                    and e.id not in consumed_ids
+                    and e.id not in manual_split_target_ids
+                    and _same_sign(tx.amount, e.amount)
+                    and abs(tx.amount - e.amount) == Decimal("0")
+                    and _date_diff_days(tx.date, e.date) <= 1
+                ]
+                if len(manual_exact) == 1 and incoming_same_day_counts.get((tx.date, amount_cents), 0) == 1:
+                    hit = (manual_exact[0], 0.0)
+                    matched_manual = True
 
             if hit:
                 target, _ = hit
@@ -672,7 +839,17 @@ def reconcile_source(
                         {"type": "cc_stmt", "parser_id": parser_id, "final_amount": float(tx.amount)}
                     ],
                 }
-                if target.is_reviewed and abs(delta) > Decimal("1"):
+                if matched_manual:
+                    plan.reconciles.append({
+                        "source_fingerprint": fp,
+                        "source_type": tx.source_type,
+                        "target_expense_id": target.id,
+                        "new_amount": None,
+                        "einvoice_id": None,
+                        "new_status": "reconciled",
+                        "metadata_patch": patch,
+                    })
+                elif target.is_reviewed and abs(delta) > Decimal("1"):
                     # Keep reviewed expense intact; emit standalone FX adjustment delta row
                     plan.reconciles.append({
                         "source_fingerprint": fp,

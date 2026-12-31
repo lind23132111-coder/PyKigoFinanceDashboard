@@ -429,6 +429,8 @@ def classify_and_evaluate_auto_lock(
             blocked_reason = "dismissed"
         elif amt <= 0:
             blocked_reason = "non_positive_amount"
+        elif meta.get("ocr_uncertain") is True:
+            blocked_reason = "ocr_uncertain"
         elif is_opaque and rec_bill is None:
             blocked_reason = "opaque_bank_debit"
         elif deterministic_hit is None:

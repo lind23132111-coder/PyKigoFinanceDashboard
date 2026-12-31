@@ -60,6 +60,7 @@ from finance_ingest.parsers.hsbc import (
     is_hsbc_cc_pdf_text,
     parse_hsbc_cc_instant_html,
     parse_hsbc_cc_local_text,
+    parse_hsbc_cc_stmt_pdf_bytes,
     parse_hsbc_stmt_text,
 )
 from finance_ingest.parsers.landbank import parse_landbank_bank_stmt_text
@@ -117,6 +118,7 @@ SUPPORTED_GMAIL_PARSERS = {
     "sinopac_bank_stmt",
     "sinopac_autodebit",
     "hsbc_cc_instant",
+    "hsbc_cc_stmt",
     "hsbc_stmt",
     "taishin_cc_stmt",
     "taishin_bank_stmt",
@@ -133,6 +135,7 @@ SUPPORTED_GMAIL_PARSERS = {
 PARSER_PASSWORD_ROLE = {
     "sinopac_cc_stmt": "id_upper",
     "sinopac_bank_stmt": "id_upper",
+    "hsbc_cc_stmt": "id_upper",
     "hsbc_stmt": "hsbc_stmt",
     "taishin_cc_stmt": "taishin_cc",
     "taishin_bank_stmt": "id_upper",
@@ -154,6 +157,7 @@ PARSER_SOURCE_TYPE = {
     "sinopac_cc_stmt": "cc_stmt",
     "taishin_cc_stmt": "cc_stmt",
     "hsbc_stmt": "cc_stmt",
+    "hsbc_cc_stmt": "cc_stmt",
     "dbs_cc_stmt": "cc_stmt",
     "cathay_cc_stmt": "cc_stmt",
     "sc_cc_stmt": "cc_stmt",
@@ -366,6 +370,8 @@ def _parse_gmail_item(
         if not kc_key:
             raise KeychainNotFoundError(f"No keychain key mapping for {owner_cfg.owner}.{role}")
         pwd = get_secret(kc_key)
+    if parser_id == "hsbc_cc_stmt":
+        return parse_hsbc_cc_stmt_pdf_bytes(attachment_bytes, password=pwd, owner=owner_lit)
     pdf_text = extract_pdf_text_in_memory(attachment_bytes, password=pwd)
 
     if parser_id == "sinopac_cc_stmt":
